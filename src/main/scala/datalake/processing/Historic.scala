@@ -31,7 +31,6 @@ final object Historic extends ProcessStrategy {
       val source: DataFrame = datalake_source.source_df
       val recordCount = source.count()
 
-      val part_values: List[String] = datalake_source.partition_columns.getOrElse(List.empty).map(_._1)
       val partition_filters: Array[String] = datalake_source.partition_columns match {
         case Some(part) => part.toArray.map(c => s"target.${c._1} IN(${c._2.toString()})")
         case None => Array.empty[String]

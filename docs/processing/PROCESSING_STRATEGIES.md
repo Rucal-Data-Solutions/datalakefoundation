@@ -104,9 +104,12 @@ A slice without rows is treated differently from a slice with data, because a fu
 | Destination does not exist yet (first run) | An empty table is created |
 | Destination exists but holds no rows | An empty table is written |
 | Destination holds rows, `allow_empty_full_load` is `false` (default) | The load fails with `EmptyFullLoadException`. Nothing is written |
-| Destination holds rows, `allow_empty_full_load` is `true` | The destination is overwritten with 0 rows and a warning is logged |
+| Destination holds rows, `allow_empty_full_load` is `true`, not partitioned | The destination is overwritten with 0 rows and a warning is logged |
+| Destination holds rows, `allow_empty_full_load` is `true`, partitioned | The load succeeds, the existing rows are kept and a warning is logged |
 
-The error names the entity, the slice and the destination, for example: `Entity 1 (reference_data): slice '2025-07-01-slice.parquet' contains no rows. A full load would overwrite path '/mnt/datalake/silver/reference_data', which still holds data. Nothing was written.`
+A destination counts as partitioned when the entity has a `partition` column or the existing table is partitioned (see [Partition Handling](#partition-handling)). An empty slice contains no partitions, so there is nothing to replace. A table that is created from an empty slice is partitioned as the entity asks. If the existing table is not partitioned the way the entity asks, the load fails with `PartitionMismatchException`, also for an empty slice.
+
+The error names the entity, the slice and the destination, for example: `Entity 1 (reference_data): slice '2025-07-01-slice.parquet' contains no rows, while path '/mnt/datalake/silver/reference_data' still holds data. The full load is refused. Nothing was written.`
 
 An empty or missing slice is also logged as a warning: `Slice '<name>' not found or empty`.
 
@@ -396,7 +399,7 @@ If the source slice contains duplicate business keys, processing fails with `Dup
 
 ### Empty Full Load
 
-If a `full` load receives an empty slice while the destination still holds rows, processing fails with `EmptyFullLoadException` and nothing is written. This prevents an empty or missing source file from wiping the silver table. Set `allow_empty_full_load` to `true` on the entity or connection if an empty slice is expected. See [Empty slices](#empty-slices).
+If a `full` load receives an empty slice while the destination still holds rows, processing fails with `EmptyFullLoadException` and nothing is written. This prevents an empty or missing source file from wiping the silver table. Set `allow_empty_full_load` to `true` on the entity or connection if an empty slice is expected: an unpartitioned destination is then emptied, a partitioned one keeps its rows. See [Empty slices](#empty-slices).
 
 ### Destination Is Not a Delta Table
 
