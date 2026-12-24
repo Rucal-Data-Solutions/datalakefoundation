@@ -23,7 +23,7 @@ Datalake Foundation can run on Microsoft Fabric. The recommended path is **Fabri
 
 ### What works as-is
 - All path-based operations (paths are metadata-driven, no hardcoded `dbfs:/`)
-- `Full` processing strategy (dynamic partition overwrite)
+- `Full` processing strategy (dynamic partition overwrite for partitioned tables)
 - SparkSession creation (standard `getOrCreate()`)
 - SQL metadata source (Azure SQL JDBC accessible from Fabric)
 - JSON metadata sources

@@ -123,7 +123,7 @@ Multiple columns can be business keys - they are combined to form a composite ke
 Columns marked as `partition` are used as Delta Lake partition columns. This affects:
 - How data is physically organized on storage
 - Partition pruning during merge operations
-- Dynamic partition overwrite behavior
+- What a full load replaces: only the partitions present in the slice (see [Partition Handling](../processing/PROCESSING_STRATEGIES.md#partition-handling))
 
 ```json
 {
@@ -131,6 +131,8 @@ Columns marked as `partition` are used as Delta Lake partition columns. This aff
   "fieldroles": ["partition"]
 }
 ```
+
+A load cannot change the partitioning of an existing table. Removing the role leaves the table partitioned. Adding it to a table that exists unpartitioned or clustered makes a full load fail with `PartitionMismatchException`; remove the role or recreate the table as partitioned.
 
 ### `calculated`
 

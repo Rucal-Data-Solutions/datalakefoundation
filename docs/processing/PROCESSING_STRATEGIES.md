@@ -6,7 +6,7 @@ Datalake Foundation provides four processing strategies for moving data from bro
 
 | Strategy | Use Case | Behavior |
 |----------|----------|----------|
-| **Full** | Initial loads, complete refreshes | Overwrites silver table with partition pruning |
+| **Full** | Initial loads, complete refreshes | Overwrites the silver table, or only the partitions present in the slice when partitioned |
 | **Merge** | Incremental delta processing | Upserts based on primary key and source hash |
 | **Historic** | SCD Type 2 tracking | Maintains version history with temporal columns |
 | **Stream** | Continuous micro-batch ingestion | Structured Streaming with pluggable write strategies |
@@ -32,7 +32,7 @@ All strategies share a common transformation pipeline before writing:
 
 ## Full Strategy
 
-The simplest strategy - performs a complete overwrite of the silver table.
+The simplest strategy - overwrites the silver table with the contents of the slice.
 
 ### Configuration
 
@@ -50,7 +50,7 @@ The simplest strategy - performs a complete overwrite of the silver table.
 1. Reads the source parquet slice from bronze layer
 2. Applies the transformation pipeline
 3. Writes to silver using `SaveMode.Overwrite`
-4. Uses dynamic partition overwrite mode (only replaces partitions present in source)
+4. Replaces the whole table, or only the partitions present in the slice when partitioned (see [Partition Handling](#partition-handling))
 
 ### When to Use
 
@@ -70,7 +70,13 @@ processing.Process() // Uses entity's configured processtype
 
 ### Partition Handling
 
-With dynamic partition overwrite mode, only partitions present in the source slice are replaced:
+A full load replaces the whole table when neither the entity nor the existing table is partitioned.
+
+When the entity has a `partition` column, or the existing table is still partitioned, only the partitions present in the source slice are replaced. Removing the `partition` role from an entity does not repartition or empty the existing table.
+
+The choice is made for each load and does not depend on the session setting for partition overwrite. It also applies to the first run of Merge and Historic, which is a full load. No configuration is needed.
+
+Example for a partitioned table:
 
 ```
 Source slice contains: year=2024, year=2025
@@ -79,6 +85,15 @@ Silver table has: year=2023, year=2024, year=2025
 Result: year=2024 and year=2025 are replaced
         year=2023 is preserved
 ```
+
+#### Partitioning and liquid clustering
+
+Partitioning and liquid clustering cannot be combined on one table. New Unity Catalog schemas with automatic liquid clustering need no extra settings:
+
+- An entity without `partition` columns loads as usual.
+- A new table for an entity with `partition` columns is created as a normal partitioned table. The schema default does not need to be turned off.
+
+Adding a `partition` role to an entity whose table already exists unpartitioned or clustered makes a full load fail with `PartitionMismatchException`. Nothing is written. Either remove the role, or recreate the table so that it is partitioned.
 
 ### Empty slices
 
@@ -386,6 +401,10 @@ If a `full` load receives an empty slice while the destination still holds rows,
 ### Destination Is Not a Delta Table
 
 If the destination is a catalog table that already exists but is not a Delta table, every processing type (`full`, `merge` and `historic`) fails with `NotADeltaTableException` and nothing is written. The message reads: `Destination table '<name>' exists but is not a Delta table. Nothing was written. Drop or migrate the table, or point the entity at a different destination. Catalog error: <details>` The details come from the catalog. If they point to missing privileges rather than a non-Delta table, fix the grants first. A table that does not exist yet is a normal first run. Path destinations are not affected.
+
+### Partition Mismatch
+
+If a full load finds that the existing destination is not partitioned the way the entity's `partition` columns ask, it fails with `PartitionMismatchException` and nothing is written. See [Partitioning and liquid clustering](#partitioning-and-liquid-clustering).
 
 ### Schema Drift
 

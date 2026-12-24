@@ -31,7 +31,7 @@ The process strategy is automatically chosen (set in metadata of the entity). Th
 
 ### 3.1. Full load
 
-**Full** is used for initial loads or full refreshes. It performs an **overwrite** write into the Silver table (dynamic partition mode).
+**Full** is used for initial loads or full refreshes. It performs an **overwrite** write into the Silver table. An unpartitioned table is replaced as a whole; on a partitioned table only the partitions present in the slice are replaced. See [Processing Strategies](docs/processing/PROCESSING_STRATEGIES.md).
 
 ```scala
 val entity = metadata.getEntity(42)

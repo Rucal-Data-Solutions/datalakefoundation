@@ -32,6 +32,8 @@ case class DatalakeSource(
 case class DuplicateBusinesskeyException(message: String) extends DatalakeException(message, Level.ERROR)
 case class NotADeltaTableException(message: String) extends DatalakeException(message, Level.ERROR)
 case class EmptyFullLoadException(message: String) extends DatalakeException(message, Level.ERROR)
+case class PartitionMismatchException(message: String)
+    extends DatalakeException(message, Level.ERROR)
 
 // Bronze(Source) -> Silver(Target)
 class Processing(private val entity: Entity, sliceFile: String, options: Map[String, String] = Map.empty) extends Serializable {

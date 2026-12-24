@@ -18,10 +18,18 @@ A `full` load that receives an empty slice (no rows, or a slice that is missing)
 | **Entities whose source can legitimately be empty** | Full loads of these entities will start failing once the destination holds rows. Set `allow_empty_full_load` to `true` on the entity or its connection to keep the previous behavior. |
 | **Destinations that are existing non-Delta tables** | Runs against these tables will fail. Drop or migrate the table to Delta, or point the entity at a different destination. |
 | **Log monitoring** | If you alert on the old message `Slice contains no data (RowCount=0)`, update it to `Slice '<name>' not found or empty`. |
+| **Liquid clustering and partitioning** | No configuration changes are needed. |
 
 ### Existing non-Delta catalog tables are no longer overwritten
 
 When the destination is a catalog table that already exists but is not a Delta table, every processing type (`full`, `merge` and `historic`) now fails with `NotADeltaTableException`. The message says the destination exists but is not a Delta table and that nothing was written. Before, `full` overwrote such a table, and `merge` and `historic` treated it as a first run and overwrote it as well. Path destinations are unchanged.
+
+### Loads into liquid clustered schemas
+
+The first load of an unpartitioned entity into a new Unity Catalog schema with automatic liquid clustering failed. It now works without extra settings. A new table for an entity with `partition` columns is created there as a normal partitioned table.
+
+- **What a full load replaces:** the whole table when neither the entity nor the existing table is partitioned, otherwise only the partitions present in the slice. This no longer depends on the session setting for partition overwrite, and also applies to the first run of Merge and Historic.
+- **Partition mismatch:** adding a `partition` role to an entity whose table already exists unpartitioned or clustered makes a full load fail with `PartitionMismatchException`. Nothing is written. Remove the role, or recreate the table so that it is partitioned.
 
 ---
 

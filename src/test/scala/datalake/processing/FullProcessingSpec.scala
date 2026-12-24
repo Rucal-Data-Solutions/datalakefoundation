@@ -3,6 +3,58 @@ package datalake.processing
 import org.scalatest.funsuite.AnyFunSuite
 import datalake.metadata._
 import org.apache.spark.sql.functions._
+import org.apache.spark.scheduler.{ SparkListener, SparkListenerJobStart }
+import org.apache.spark.sql.catalyst.plans.logical.{ CreateTableAsSelect, ReplaceTableAsSelect }
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
+import org.apache.spark.sql.util.{ CaseInsensitiveStringMap, QueryExecutionListener }
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
+import org.apache.spark.sql.connector.catalog.{ Column, Identifier, Table, TableCapability }
+import org.apache.spark.sql.connector.catalog.{ TableCatalog, TableChange }
+import org.apache.spark.sql.connector.expressions.{ Expressions, Transform }
+import org.apache.spark.sql.types.{ IntegerType, StringType, StructType }
+
+object PartitionedStubCatalog {
+  val Database = "stub_shared_db"
+  val Table = "stub_shared_table"
+}
+
+// A second catalog holding one table, partitioned on region. Only metadata can be read.
+class PartitionedStubCatalog extends TableCatalog {
+  private var catalogName: String = _
+
+  override def initialize(name: String, options: CaseInsensitiveStringMap): Unit =
+    catalogName = name
+  override def name(): String = catalogName
+
+  override def loadTable(ident: Identifier): Table = {
+    val known = ident.namespace().sameElements(Array(PartitionedStubCatalog.Database)) &&
+      ident.name() == PartitionedStubCatalog.Table
+    if (!known) throw new NoSuchTableException(ident)
+    new Table {
+      override def name(): String = ident.toString
+      override def schema(): StructType =
+        new StructType().add("ID", IntegerType).add("region", StringType)
+      override def columns(): Array[Column] =
+        Array(Column.create("ID", IntegerType), Column.create("region", StringType))
+      override def partitioning(): Array[Transform] = Array(Expressions.identity("region"))
+      override def capabilities(): java.util.Set[TableCapability] =
+        java.util.Collections.emptySet[TableCapability]()
+    }
+  }
+
+  private def readOnly = throw new UnsupportedOperationException("read only stub")
+  override def listTables(namespace: Array[String]): Array[Identifier] = readOnly
+  override def createTable(
+      ident: Identifier,
+      columns: Array[Column],
+      partitions: Array[Transform],
+      properties: java.util.Map[String, String]
+  ): Table = readOnly
+  override def alterTable(ident: Identifier, changes: TableChange*): Table = readOnly
+  override def dropTable(ident: Identifier): Boolean = readOnly
+  override def renameTable(from: Identifier, to: Identifier): Unit = readOnly
+}
 
 class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
 
@@ -13,7 +65,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
       useCatalog: Boolean = false,
       entitySettings: Seq[String] = Seq.empty,
       connectionSettings: Seq[String] = Seq.empty,
-      bronzeTable: Option[String] = None
+      bronzeTable: Option[String] = None,
+      partitionOnSource: Boolean = false,
+      processType: String = "full",
+      environment: Option[Environment] = None
   ): (Entity, Output, Paths) = {
     val partitionColumn = if (hasPartition) """
       {
@@ -22,6 +77,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
         "datatype": "string",
         "fieldroles": ["calculated", "partition"],
         "expression": "'EMEA'"
+      },""" else if (partitionOnSource) """
+      {
+        "name": "region",
+        "fieldroles": ["partition"]
       },""" else ""
 
     val silverSetting = if (useCatalog) s""" "silver_table": "test_db_${testId}.test_table" """ else ""
@@ -55,7 +114,7 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
           "name": "full_test_${Math.abs(testId.hashCode) % 1000000}",
           "enabled": true,
           "connection": "test_connection",
-          "processtype": "full",
+          "processtype": "${processType}",
           "watermark": [],
           "columns": [
             ${partitionColumn}
@@ -75,7 +134,7 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
 
     val settings = new StringMetadataSettings()
     settings.initialize(testMetadataJson)
-    val metadata = new Metadata(settings, override_env)
+    val metadata = new Metadata(settings, environment.getOrElse(override_env))
     val entity = metadata.getEntity(entityId)
     val output = entity.getOutput
     val paths = entity.getPaths
@@ -419,5 +478,448 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
       }
       assert(spark.read.table(table).count() === 2)
     }
+  }
+
+  // ---- Partition overwrite mode and liquid clustering (#80) ----
+
+  private val overwriteModeKey = "spark.sql.sources.partitionOverwriteMode"
+
+  private def withDynamicSessionConf(body: => Unit): Unit = {
+    val previous = spark.conf.getOption(overwriteModeKey)
+    spark.conf.set(overwriteModeKey, "dynamic")
+    try body
+    finally previous match {
+      case Some(value) => spark.conf.set(overwriteModeKey, value)
+      case None        => spark.conf.unset(overwriteModeKey)
+    }
+  }
+
+  // Query execution events are delivered asynchronously.
+  private def awaitListeners(): Unit = {
+    val context = spark.sparkContext
+    val bus = context.getClass.getMethod("listenerBus").invoke(context)
+    bus.getClass.getMethod("waitUntilEmpty").invoke(bus)
+    ()
+  }
+
+  // The partitionOverwriteMode option of every path or table overwrite that body executes, None
+  // when the option was not passed. Open source Delta ignores the mode on unpartitioned tables,
+  // so the resulting rows cannot show which mode was used. Writes nested inside a saveAsTable
+  // are not recorded.
+  private def overwriteModes(body: => Unit): Seq[Option[String]] = {
+    val modes = new java.util.concurrent.ConcurrentLinkedQueue[Option[String]]()
+    def record(options: scala.collection.Map[String, String]): Unit = {
+      modes.add(options.collectFirst {
+        case (key, value) if key.equalsIgnoreCase("partitionOverwriteMode") => value
+      })
+      ()
+    }
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        qe.analyzed match {
+          case command: SaveIntoDataSourceCommand => record(command.options)
+          case command: CreateTableAsSelect       => record(command.writeOptions)
+          case command: ReplaceTableAsSelect      => record(command.writeOptions)
+          case _                                  =>
+        }
+      override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    awaitListeners()
+    spark.listenerManager.register(listener)
+    try {
+      body
+      awaitListeners()
+    } finally spark.listenerManager.unregister(listener)
+    modes.toArray(Array.empty[Option[String]]).toSeq
+  }
+
+  private val static = Seq(Some("static"))
+  private val dynamic = Seq(Some("dynamic"))
+
+  private def writeRegionSlice(
+      paths: Paths,
+      slice: String,
+      rows: Seq[(Int, String)],
+      testId: String
+  ): Unit = {
+    import spark.implicits._
+    rows.map { case (id, region) => (id, region, testId) }.toDF("ID", "region", "test_id")
+      .write.mode("overwrite").parquet(s"${paths.bronzepath}/$slice")
+  }
+
+  private def ids(output: Output): Set[Int] =
+    readSilver(output).select("ID").collect().map(_.get(0).toString.toInt).toSet
+
+  private def sqlName(output: Output): String = output.silver match {
+    case PathLocation(path)  => s"delta.`$path`"
+    case TableLocation(name) => name
+  }
+
+  private def silverDetail(output: Output, column: String): Seq[String] =
+    spark.sql(s"DESCRIBE DETAIL ${sqlName(output)}").select(column).head().getSeq[String](0).toSeq
+
+  private def dropTestDatabase(testId: String): Unit = {
+    spark.sql(s"DROP DATABASE IF EXISTS `test_db_$testId` CASCADE")
+    ()
+  }
+
+  Seq(false, true).foreach { useCatalog =>
+    val location = if (useCatalog) "table" else "path"
+
+    test(s"Unpartitioned full load replaces everything with a dynamic session conf ($location)") {
+      val testId = uniqueId(s"static_$location")
+      val (entity, output, paths) =
+        createTestEntity(2200, testId, useCatalog = useCatalog, partitionOnSource = false)
+      try withDynamicSessionConf {
+        writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+        writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+        assert(overwriteModes(new Processing(entity, "one.parquet").Process(Full)) === static)
+        assert(overwriteModes(new Processing(entity, "two.parquet").Process(Full)) === static)
+        assert(ids(output) === Set(3))
+      }
+      finally dropTestDatabase(testId)
+    }
+
+    test(s"Partitioned entity keeps partitions that are absent from the slice ($location)") {
+      val testId = uniqueId(s"keep_$location")
+      val (entity, output, paths) =
+        createTestEntity(2201, testId, useCatalog = useCatalog, partitionOnSource = true)
+      try withDynamicSessionConf {
+        writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+        writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+        assert(overwriteModes(new Processing(entity, "one.parquet").Process(Full)) === dynamic)
+        assert(overwriteModes(new Processing(entity, "two.parquet").Process(Full)) === dynamic)
+        assert(ids(output) === Set(1, 3))
+      }
+      finally dropTestDatabase(testId)
+    }
+
+    test(s"Unpartitioned entity on a partitioned table keeps absent partitions ($location)") {
+      val testId = uniqueId(s"was_partitioned_$location")
+      val (partitioned, output, paths) =
+        createTestEntity(2202, testId, useCatalog = useCatalog, partitionOnSource = true)
+      val (unpartitioned, _, _) = createTestEntity(2202, testId, useCatalog = useCatalog)
+      try withDynamicSessionConf {
+        writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+        writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+        new Processing(partitioned, "one.parquet").Process(Full)
+        val modes = overwriteModes(new Processing(unpartitioned, "two.parquet").Process(Full))
+        assert(modes === dynamic)
+        assert(ids(output) === Set(1, 3))
+        assert(silverDetail(output, "partitionColumns") === Seq("region"))
+      }
+      finally dropTestDatabase(testId)
+    }
+
+    test(s"Full load onto a clustered open source Delta table replaces the rows ($location)") {
+      val testId = uniqueId(s"clustered_$location")
+      val (entity, output, paths) = createTestEntity(2203, testId, useCatalog = useCatalog)
+      try {
+        writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+        writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+        new Processing(entity, "one.parquet").Process(Full)
+        spark.sql(s"ALTER TABLE ${sqlName(output)} CLUSTER BY (ID)")
+        assert(silverDetail(output, "clusteringColumns") === Seq("ID"))
+        new Processing(entity, "two.parquet").Process(Full)
+        assert(ids(output) === Set(3))
+      } finally dropTestDatabase(testId)
+    }
+  }
+
+  Seq(false, true).foreach { useCatalog =>
+    Seq(false, true).foreach { clustered =>
+      val location = if (useCatalog) "table" else "path"
+      val kind = if (clustered) "a clustered" else "an unpartitioned"
+
+      test(s"Partitioned entity on $kind $location throws a clear error and keeps the rows") {
+        val testId = uniqueId(s"mismatch_${location}_$clustered")
+        val (unpartitioned, output, paths) =
+          createTestEntity(2204, testId, useCatalog = useCatalog)
+        val (partitioned, _, _) =
+          createTestEntity(2204, testId, useCatalog = useCatalog, partitionOnSource = true)
+        try {
+          writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+          writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+          new Processing(unpartitioned, "one.parquet").Process(Full)
+          if (clustered) spark.sql(s"ALTER TABLE ${sqlName(output)} CLUSTER BY (ID)")
+
+          val ex = intercept[PartitionMismatchException] {
+            new Processing(partitioned, "two.parquet").Process(Full)
+          }
+
+          val target = output.silver match {
+            case PathLocation(path)  => path
+            case TableLocation(name) => name
+          }
+          Seq(
+            "Entity 2204",
+            partitioned.Name,
+            target,
+            "partition column(s) region",
+            "No data was written",
+            "recreate the table",
+            "defaultClusterByAuto"
+          ).foreach(part => assert(ex.getMessage.contains(part), s"message should mention $part"))
+          assert(!ex.getMessage.contains("would be created"))
+          assert(ex.getCause != null)
+          assert(ex.getMessage.contains(ex.getCause.getMessage))
+          assert(ids(output) === Set(1, 2))
+        } finally dropTestDatabase(testId)
+      }
+    }
+  }
+
+  test("A schema mismatch on a partitioned entity is not reported as a partition mismatch") {
+    import spark.implicits._
+    val testId = uniqueId("schema_mismatch")
+    val (entity, output, paths) = createTestEntity(2209, testId, partitionOnSource = true)
+    writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+    new Processing(entity, "one.parquet").Process(Full)
+    Seq((3, "B", testId, "new")).toDF("ID", "region", "test_id", "extra")
+      .write.mode("overwrite").parquet(s"${paths.bronzepath}/two.parquet")
+
+    val ex = intercept[org.apache.spark.sql.AnalysisException] {
+      new Processing(entity, "two.parquet").Process(Full)
+    }
+
+    assert(ex.getMessage.contains("schema mismatch"))
+    assert(ids(output) === Set(1, 2))
+  }
+
+  test("Partition mismatch is recognised by its text or code, also when nested in a cause") {
+    // Text as raised by Databricks for a partitioned write onto a clustered table.
+    val databricks = new RuntimeException(
+      "[_LEGACY_ERROR_TEMP_DELTA_0007] Partition columns do not match the partition columns " +
+        "of the table. Given: [`region`] Table: []"
+    )
+    assert(Full.isPartitionMismatch(databricks))
+    assert(Full.isPartitionMismatch(new RuntimeException("Job aborted", databricks)))
+    assert(Full.isPartitionMismatch(new RuntimeException(null: String, databricks)))
+    assert(Full.isPartitionMismatch(new RuntimeException(
+      "[DELTA_CLUSTERING_WITH_DYNAMIC_PARTITION_OVERWRITE] Dynamic partition overwrite mode " +
+        "is not allowed for Delta table with Liquid clustering.")))
+    assert(!Full.isPartitionMismatch(new RuntimeException(
+      "[_LEGACY_ERROR_TEMP_DELTA_0007] A schema mismatch detected when writing")))
+    assert(!Full.isPartitionMismatch(new RuntimeException(null: String)))
+  }
+
+  Seq("merge", "historic").foreach { processType =>
+    test(s"First run of $processType with an unpartitioned entity creates the table") {
+      val testId = uniqueId(s"first_$processType")
+      val (entity, output, paths) =
+        createTestEntity(2205, testId, useCatalog = true, processType = processType)
+      try withDynamicSessionConf {
+        assert(entity.ProcessType.Name === processType)
+        writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+        assert(overwriteModes(new Processing(entity, "one.parquet").Process()) === static)
+        assert(ids(output) === Set(1, 2))
+        assert(silverDetail(output, "partitionColumns").isEmpty)
+      }
+      finally dropTestDatabase(testId)
+    }
+  }
+
+  test("Full load onto an existing view behaves as before") {
+    val testId = uniqueId("view_target")
+    val (entity, output, paths) = createTestEntity(2206, testId, useCatalog = true)
+    try {
+      spark.sql(s"CREATE DATABASE `test_db_$testId`")
+      spark.sql(s"CREATE VIEW ${sqlName(output)} AS SELECT 1 AS ID")
+      writeRegionSlice(paths, "one.parquet", Seq((5, "A")), testId)
+      new Processing(entity, "one.parquet").Process(Full)
+      assert(ids(output) === Set(5))
+    } finally dropTestDatabase(testId)
+  }
+
+  private def withCurrentDatabase(database: String)(body: => Unit): Unit = {
+    val previous = spark.catalog.currentDatabase
+    spark.sql(s"CREATE DATABASE IF NOT EXISTS $database")
+    spark.catalog.setCurrentDatabase(database)
+    try body
+    finally {
+      spark.catalog.setCurrentDatabase(previous)
+      if (database != "default") spark.sql(s"DROP DATABASE IF EXISTS $database CASCADE")
+      ()
+    }
+  }
+
+  // An unpartitioned entity loads region B onto a real table with regions A and B, while a temp
+  // view with the same one-part name hides that table from unqualified catalog lookups.
+  private def loadWithShadowingView(
+      partitionedTable: Boolean,
+      database: String
+  ): (Seq[Option[String]], Set[Int]) = {
+    val testId = uniqueId("shadow_view")
+    val table = s"shadow_$testId"
+    val silver = Seq(s""" "silver_table": "$table" """)
+    val (first, _, paths) = createTestEntity(
+      2207, testId, entitySettings = silver, partitionOnSource = partitionedTable)
+    val (unpartitioned, _, _) = createTestEntity(2207, testId, entitySettings = silver)
+    var result: (Seq[Option[String]], Set[Int]) = (Seq.empty, Set.empty)
+    withCurrentDatabase(database) {
+      try {
+        writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+        writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+        new Processing(first, "one.parquet").Process(Full)
+        spark.range(1).createOrReplaceTempView(table)
+
+        val modes = overwriteModes(new Processing(unpartitioned, "two.parquet").Process(Full))
+
+        val rows = spark.table(s"spark_catalog.$database.$table").select("ID").collect()
+        result = (modes, rows.map(_.get(0).toString.toInt).toSet)
+      } finally {
+        spark.catalog.dropTempView(table)
+        spark.sql(s"DROP TABLE IF EXISTS spark_catalog.$database.$table")
+        ()
+      }
+    }
+    result
+  }
+
+  Seq("default", "shadow_current_db").foreach { database =>
+    test(s"A shadowing temp view does not hide a partitioned table ($database)") {
+      assert(loadWithShadowingView(partitionedTable = true, database) === ((dynamic, Set(1, 3))))
+    }
+
+    test(s"A shadowing temp view does not change the mode of an unpartitioned table ($database)") {
+      assert(loadWithShadowingView(partitionedTable = false, database) === ((static, Set(3))))
+    }
+  }
+
+  test("A failing partition lookup falls back to dynamic mode and the load succeeds") {
+    // Delta accepts a relative path for reading and writing, but not as delta.`path`.
+    val testId = uniqueId("lookup_fails")
+    val workingDirectory = java.nio.file.Paths.get("").toAbsolutePath
+    val environment = override_env.copy(root_folder =
+      workingDirectory.relativize(java.nio.file.Paths.get(testBasePath)).toString)
+    val (partitioned, output, paths) = createTestEntity(
+      2208, testId, partitionOnSource = true, environment = Some(environment))
+    val (unpartitioned, _, _) =
+      createTestEntity(2208, testId, environment = Some(environment))
+    writeRegionSlice(paths, "one.parquet", Seq((1, "A"), (2, "B")), testId)
+    writeRegionSlice(paths, "two.parquet", Seq((3, "B")), testId)
+    new Processing(partitioned, "one.parquet").Process(Full)
+    val path = output.silver.asInstanceOf[PathLocation].path
+    assert(!new java.io.File(path).isAbsolute)
+    intercept[org.apache.spark.sql.AnalysisException](spark.catalog.listColumns(s"delta.`$path`"))
+
+    val modes = overwriteModes(new Processing(unpartitioned, "two.parquet").Process(Full))
+
+    assert(modes === dynamic)
+    assert(ids(output) === Set(1, 3))
+  }
+
+  // Counts only the jobs of this thread's job group, so unrelated jobs cannot interfere.
+  private def jobsStartedBy(body: => Unit): Int = {
+    val group = uniqueId("lookup_jobs")
+    val jobs = new java.util.concurrent.atomic.AtomicInteger
+    val listener = new SparkListener {
+      override def onJobStart(job: SparkListenerJobStart): Unit = {
+        if (Option(job.properties).exists(_.getProperty("spark.jobGroup.id") == group)) {
+          jobs.incrementAndGet()
+        }
+        ()
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    spark.sparkContext.setJobGroup(group, group)
+    try {
+      body
+      awaitListeners()
+    } finally {
+      spark.sparkContext.clearJobGroup()
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    jobs.get
+  }
+
+  test("The partition lookup starts no Spark jobs") {
+    import spark.implicits._
+    val testId = uniqueId("lookup_cost")
+    val path = s"$testBasePath/silver/$testId"
+    val oneName = s"one_$testId"
+    val database = s"test_db_$testId"
+    val twoName = s"$database.two_part"
+    val data = Seq((1, "A")).toDF("ID", "region")
+    try {
+      spark.sql(s"CREATE DATABASE `$database`")
+      for (partitioned <- Seq(true, false)) {
+        def writer = {
+          val base = data.write.format("delta").mode("overwrite").option("overwriteSchema", "true")
+          if (partitioned) base.partitionBy("region") else base
+        }
+        writer.save(path)
+        writer.saveAsTable(oneName)
+        writer.saveAsTable(twoName)
+
+        Seq(PathLocation(path), TableLocation(oneName), TableLocation(twoName)).foreach { target =>
+          org.apache.spark.sql.delta.DeltaLog.clearCache()
+          var answer = !partitioned
+          val jobs = jobsStartedBy { answer = Full.destinationIsPartitioned(target)(spark) }
+          assert(answer === partitioned, s"for $target")
+          assert(jobs === 0, s"for $target")
+        }
+      }
+    } finally {
+      spark.sql(s"DROP TABLE IF EXISTS $oneName")
+      dropTestDatabase(testId)
+    }
+  }
+
+  private def withStubCatalog(body: => Unit): Unit = {
+    val catalog = spark.catalog.currentCatalog()
+    val database = spark.catalog.currentDatabase
+    spark.conf.set("spark.sql.catalog.lookup_stub", classOf[PartitionedStubCatalog].getName)
+    try {
+      spark.catalog.setCurrentCatalog("lookup_stub")
+      spark.catalog.setCurrentDatabase(PartitionedStubCatalog.Database)
+      body
+    } finally {
+      spark.catalog.setCurrentCatalog(catalog)
+      spark.catalog.setCurrentDatabase(database)
+      spark.conf.unset("spark.sql.catalog.lookup_stub")
+    }
+  }
+
+  test("Table names are looked up in the current catalog, not first in spark_catalog") {
+    import spark.implicits._
+    val db = PartitionedStubCatalog.Database
+    val table = PartitionedStubCatalog.Table
+    try {
+      spark.sql(s"CREATE DATABASE IF NOT EXISTS $db")
+      Seq((1, "A")).toDF("ID", "region").write.format("delta").saveAsTable(s"$db.$table")
+      assert(!Full.destinationIsPartitioned(TableLocation(s"$db.$table"))(spark))
+
+      withStubCatalog {
+        assert(Full.destinationIsPartitioned(TableLocation(s"$db.$table"))(spark))
+        assert(Full.destinationIsPartitioned(TableLocation(table))(spark))
+        // Only in the stub catalog nothing exists under this name.
+        assert(!Full.destinationIsPartitioned(TableLocation(s"$db.missing"))(spark))
+      }
+    } finally {
+      spark.sql(s"DROP DATABASE IF EXISTS $db CASCADE")
+      ()
+    }
+  }
+
+  test("A missing table or schema is not partitioned, a failing existence check is assumed to be") {
+    val testId = uniqueId("existence")
+    assert(!Full.destinationIsPartitioned(TableLocation(s"missing_$testId"))(spark))
+    assert(!Full.destinationIsPartitioned(TableLocation(s"missing_$testId.table"))(spark))
+    // A hyphen needs quoting, so the existence check itself fails on this name.
+    intercept[org.apache.spark.sql.AnalysisException](spark.catalog.tableExists("no-such.table"))
+    assert(Full.destinationIsPartitioned(TableLocation("no-such.table"))(spark))
+  }
+
+  test("A path containing a backtick is looked up") {
+    import spark.implicits._
+    val path = s"$testBasePath/silver/${uniqueId("back`tick")}"
+    val data = Seq((1, "A")).toDF("ID", "region")
+    data.write.format("delta").save(path)
+    // False can only come from a real answer: a failing lookup answers true.
+    assert(!Full.destinationIsPartitioned(PathLocation(path))(spark))
+    data.write.format("delta").mode("overwrite").option("overwriteSchema", "true")
+      .partitionBy("region").save(path)
+    assert(Full.destinationIsPartitioned(PathLocation(path))(spark))
   }
 }

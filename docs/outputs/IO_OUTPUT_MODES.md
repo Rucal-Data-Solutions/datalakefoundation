@@ -86,6 +86,8 @@ Catalog mode writes data to Unity Catalog managed tables.
 }
 ```
 
+Schemas with automatic liquid clustering need no extra settings. For entities with `partition` columns, see [Partitioning and liquid clustering](../processing/PROCESSING_STRATEGIES.md#partitioning-and-liquid-clustering).
+
 ### Default Table Names
 
 When using catalog mode, default table names follow this pattern:
