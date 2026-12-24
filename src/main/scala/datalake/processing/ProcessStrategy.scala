@@ -50,36 +50,41 @@ abstract class ProcessStrategy {
     destination match {
       case PathLocation(path) =>
         !DeltaTable.isDeltaTable(spark, path)
-      case TableLocation(table) =>
-        try {
-          val exists =
-            try spark.catalog.tableExists(table)
-            catch {
-              // Missing schema or catalog: the table is not there yet.
-              case _: AnalysisException => false
-            }
-          if (!exists) {
-            true
-          } else {
-            try {
-              DeltaTable.forName(table)
-              false
-            } catch {
-              case e: AnalysisException =>
-                throw NotADeltaTableException(
-                  s"Destination table '$table' exists but is not a Delta table. " +
-                    "Nothing was written. Drop or migrate the table, or point the entity " +
-                    s"at a different destination. Catalog error: ${e.getMessage}"
-                )
-            }
-          }
-        } catch {
-          case e: DatalakeException => throw e
-          case e: Exception =>
-            logger.error(s"Unexpected error checking Delta table existence for '$table'. " +
-              "Refusing to default to full overwrite to prevent data loss.", e)
-            throw e
+      case TableLocation(table) => isFirstRunTable(table, table)
+    }
+  }
+
+  // Looks up lookupName, and names configuredName in errors: a caller may have to qualify the
+  // name, while the user only knows it the way it was configured.
+  protected def isFirstRunTable(lookupName: String, configuredName: String): Boolean = {
+    try {
+      val exists =
+        try spark.catalog.tableExists(lookupName)
+        catch {
+          // Missing schema or catalog: the table is not there yet.
+          case _: AnalysisException => false
         }
+      if (!exists) {
+        true
+      } else {
+        try {
+          DeltaTable.forName(lookupName)
+          false
+        } catch {
+          case e: AnalysisException =>
+            throw NotADeltaTableException(
+              s"Destination table '$configuredName' exists but is not a Delta table. " +
+                "Nothing was written. Drop or migrate the table, or point the entity " +
+                s"at a different destination. Catalog error: ${e.getMessage}"
+            )
+        }
+      }
+    } catch {
+      case e: DatalakeException => throw e
+      case e: Exception =>
+        logger.error(s"Unexpected error checking Delta table existence for '$configuredName'. " +
+          "Refusing to default to full overwrite to prevent data loss.", e)
+        throw e
     }
   }
 

@@ -16,13 +16,13 @@ A `full` load that receives an empty slice (no rows, or a slice that is missing)
 | Topic | Action required |
 |---|---|
 | **Entities whose source can legitimately be empty** | Full loads of these entities will start failing once the destination holds rows. Set `allow_empty_full_load` to `true` on the entity or its connection to keep the previous behavior. |
-| **Destinations that are existing non-Delta tables** | Runs against these tables will fail. Drop or migrate the table to Delta, or point the entity at a different destination. |
+| **Destinations that are existing non-Delta tables or views** | Runs against these destinations will fail. Drop or migrate the table to Delta, drop the view, or point the entity at a different destination. |
 | **Log monitoring** | If you alert on the old message `Slice contains no data (RowCount=0)`, update it to `Slice '<name>' not found or empty`. |
 | **Liquid clustering and partitioning** | No configuration changes are needed. |
 
 ### Existing non-Delta catalog tables are no longer overwritten
 
-When the destination is a catalog table that already exists but is not a Delta table, every processing type (`full`, `merge` and `historic`) now fails with `NotADeltaTableException`. The message says the destination exists but is not a Delta table and that nothing was written. Before, `full` overwrote such a table, and `merge` and `historic` treated it as a first run and overwrote it as well. Path destinations are unchanged.
+When the destination is a catalog table that already exists but is not a Delta table, every processing type (`full`, `merge` and `historic`) now fails with `NotADeltaTableException`. The message says the destination exists but is not a Delta table and that nothing was written. Before, `full` overwrote such a table, and `merge` and `historic` treated it as a first run and overwrote it as well. A view counts as such a destination too. Path destinations are unchanged.
 
 ### Loads into liquid clustered schemas
 

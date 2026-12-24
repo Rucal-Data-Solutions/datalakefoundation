@@ -53,6 +53,26 @@ final object Full extends ProcessStrategy {
     }
   }
 
+  // The shapes of table name a full load can write to.
+  private def databaseAndTable(table: String): Option[(String, String)] =
+    table.split("\\.") match {
+      case Array(db, tbl) => Some((db, tbl))
+      case Array(tbl)     => Some(("default", tbl))
+      case _              => None
+    }
+
+  // saveAsTable silently replaces an existing parquet table or view. Names that cannot be
+  // written to are left to the write, which rejects them.
+  private[processing] def refuseNonDeltaDestination(
+      destination: OutputLocation
+  )(implicit spark: SparkSession): Unit =
+    destination match {
+      case TableLocation(table) if databaseAndTable(table).isDefined =>
+        isFirstRunTable(qualifiedName(table), table)
+        ()
+      case _ => ()
+    }
+
   // Catalog metadata only: DESCRIBE DETAIL would start Spark jobs over the Delta log.
   private[processing] def destinationIsPartitioned(
       destination: OutputLocation
@@ -86,6 +106,9 @@ final object Full extends ProcessStrategy {
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env: Environment = processing.environment
 
+    // First, so that a refused load reads, writes and creates nothing.
+    refuseNonDeltaDestination(processing.destination)
+
     val datalake_source = processing.getSource
     val source: DataFrame = datalake_source.source_df
     val recordCount = source.count()
@@ -97,7 +120,12 @@ final object Full extends ProcessStrategy {
 
     // Only an empty slice needs the row check on the destination.
     if (recordCount == 0) {
-      if (destinationHasRows(processing.destination)) {
+      // Qualified, or a temp view of the same name would answer for the destination.
+      val destination = processing.destination match {
+        case TableLocation(name) => TableLocation(qualifiedName(name))
+        case path                => path
+      }
+      if (destinationHasRows(destination)) {
         if (!processing.allowEmptyFullLoad) {
           throw EmptyFullLoadException(
             s"Entity ${processing.entity_id} (${processing.getEntity.Name}): slice " +
@@ -151,11 +179,9 @@ final object Full extends ProcessStrategy {
       case TableLocation(table) =>
         logger.info(s"Writing to table: $table")
         // Extract database name and create if it doesn't exist
-        val (databaseName, tableName) = table.split("\\.") match {
-          case Array(db, tbl) => (db, tbl)
-          case Array(tbl) => ("default", tbl)
-          case _ => throw new IllegalArgumentException(s"Invalid table name format: $table")
-        }
+        val (databaseName, tableName) = databaseAndTable(table).getOrElse(
+          throw new IllegalArgumentException(s"Invalid table name format: $table")
+        )
         
         // Create database if it doesn't exist
         logger.debug(s"Creating database '$databaseName' if it doesn't exist")
