@@ -400,7 +400,7 @@ If a `full` load receives an empty slice while the destination still holds rows,
 
 ### Destination Is Not a Delta Table
 
-If the destination is a catalog table that already exists but is not a Delta table, every processing type (`full`, `merge` and `historic`) fails with `NotADeltaTableException` and nothing is written. The message reads: `Destination table '<name>' exists but is not a Delta table. Nothing was written. Drop or migrate the table, or point the entity at a different destination. Catalog error: <details>` The details come from the catalog. If they point to missing privileges rather than a non-Delta table, fix the grants first. A table that does not exist yet is a normal first run. Path destinations are not affected.
+If the destination is a catalog table that already exists but is not a Delta table, or is a view, every processing type (`full`, `merge` and `historic`) fails with `NotADeltaTableException` and nothing is written. The message reads: `Destination table '<name>' exists but is not a Delta table. Nothing was written. Drop or migrate the table, or point the entity at a different destination. Catalog error: <details>` The details come from the catalog. If they point to missing privileges rather than a non-Delta table, fix the grants first. A table that does not exist yet is a normal first run. Path destinations are not affected.
 
 ### Partition Mismatch
 

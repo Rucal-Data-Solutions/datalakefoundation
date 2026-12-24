@@ -469,15 +469,128 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
     }
   }
 
-  test("Merge onto an existing non-Delta table throws instead of diverting to Full") {
-    val testId = uniqueId("merge_nondelta")
+  private def assertParquetTableIntact(table: String): Unit = {
+    assert(spark.sessionState.catalog
+      .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(table))
+      .provider === Some("parquet"))
+    assert(spark.read.table(table).select("ID").collect().map(_.getInt(0)).toSet === Set(1, 2))
+  }
+
+  // By name: a strategy object can only be initialised once the Spark session exists.
+  Seq[(String, () => ProcessStrategy)]("merge" -> (() => Merge), "historic" -> (() => Historic))
+    .foreach { case (name, strategy) =>
+    test(s"$name onto an existing non-Delta table throws instead of diverting to Full") {
+      val testId = uniqueId(s"${name}_nondelta")
+      withParquetSilverTable(testId) { (entity, paths, table) =>
+        writeSlice(paths, "data.parquet", Seq(5, 6, 7), testId)
+        intercept[NotADeltaTableException] {
+          new Processing(entity, "data.parquet").Process(strategy())
+        }
+        assertParquetTableIntact(table)
+      }
+    }
+
+    test(s"$name onto an existing view throws and leaves the view") {
+      val testId = uniqueId(s"${name}_view")
+      val (entity, output, paths) = createTestEntity(2112, testId, useCatalog = true)
+      try {
+        spark.sql(s"CREATE DATABASE `test_db_$testId`")
+        spark.sql(s"CREATE VIEW ${sqlName(output)} AS SELECT 1 AS ID")
+        writeSlice(paths, "data.parquet", Seq(5), testId)
+        intercept[NotADeltaTableException] {
+          new Processing(entity, "data.parquet").Process(strategy())
+        }
+        assert(spark.catalog.getTable(sqlName(output)).tableType === "VIEW")
+        assert(ids(output) === Set(1))
+      } finally dropTestDatabase(testId)
+    }
+  }
+
+  test("Full load with rows onto an existing non-Delta table throws and leaves it") {
+    val testId = uniqueId("rows_nondelta")
     withParquetSilverTable(testId) { (entity, paths, table) =>
       writeSlice(paths, "data.parquet", Seq(5, 6, 7), testId)
-      intercept[NotADeltaTableException] {
-        new Processing(entity, "data.parquet").Process(Merge)
+      val ex = intercept[NotADeltaTableException] {
+        new Processing(entity, "data.parquet").Process(Full)
       }
-      assert(spark.read.table(table).count() === 2)
+      assert(ex.getMessage.contains(s"Destination table '$table' exists"))
+      assertParquetTableIntact(table)
     }
+  }
+
+  test("Partitioned full load onto an existing non-Delta table throws and leaves it") {
+    import spark.implicits._
+    val testId = uniqueId("rows_nondelta_partitioned")
+    val (entity, output, paths) =
+      createTestEntity(2109, testId, useCatalog = true, partitionOnSource = true)
+    try {
+      spark.sql(s"CREATE DATABASE `test_db_$testId`")
+      Seq((1, "A"), (2, "B")).toDF("ID", "region")
+        .write.format("parquet").partitionBy("region").saveAsTable(sqlName(output))
+      writeRegionSlice(paths, "one.parquet", Seq((3, "B")), testId)
+      intercept[NotADeltaTableException] {
+        new Processing(entity, "one.parquet").Process(Full)
+      }
+      assertParquetTableIntact(sqlName(output))
+    } finally dropTestDatabase(testId)
+  }
+
+  test("A three part table name is still rejected as an invalid name") {
+    val testId = uniqueId("three_part")
+    withParquetSilverTable(testId) { (_, paths, table) =>
+      val silver = Seq(s""" "silver_table": "spark_catalog.$table" """)
+      val (entity, _, _) = createTestEntity(2108, testId, entitySettings = silver)
+      writeSlice(paths, "data.parquet", Seq(5), testId)
+      intercept[IllegalArgumentException] {
+        new Processing(entity, "data.parquet").Process(Full)
+      }
+      assertParquetTableIntact(table)
+    }
+  }
+
+  test("The destination check starts no Spark jobs") {
+    val testId = uniqueId("check_cost")
+    val (entity, output, paths) = createTestEntity(2110, testId, useCatalog = true)
+    try {
+      writeSlice(paths, "data.parquet", Seq(1, 2), testId)
+      def check(): Unit = Full.refuseNonDeltaDestination(output.silver)(spark)
+
+      assert(jobsStartedBy(check()) === 0, "missing schema")
+      new Processing(entity, "data.parquet").Process(Full)
+      org.apache.spark.sql.delta.DeltaLog.clearCache()
+      assert(jobsStartedBy(check()) === 0, "existing Delta table")
+    } finally dropTestDatabase(testId)
+
+    // A refused load does not get as far as reading the slice. The strategy is called directly:
+    // Processing.Process also flushes the logs, which is a job of its own.
+    val parquetId = uniqueId("refusal_cost")
+    withParquetSilverTable(parquetId) { (entity, paths, _) =>
+      writeSlice(paths, "data.parquet", Seq(5), parquetId)
+      val jobs = jobsStartedBy {
+        intercept[NotADeltaTableException] {
+          Full.Process(new Processing(entity, "data.parquet"))(spark)
+        }
+        ()
+      }
+      assert(jobs === 0)
+    }
+  }
+
+  test("Full load repairs a Delta table whose files are gone") {
+    val testId = uniqueId("files_gone")
+    val (entity, output, paths) = createTestEntity(2111, testId, useCatalog = true)
+    try {
+      writeSlice(paths, "data.parquet", Seq(1, 2), testId)
+      new Processing(entity, "data.parquet").Process(Full)
+      val location = spark.sql(s"DESCRIBE DETAIL ${sqlName(output)}").select("location")
+        .head().getString(0)
+      org.apache.commons.io.FileUtils.deleteDirectory(new java.io.File(new java.net.URI(location)))
+      org.apache.spark.sql.delta.DeltaLog.clearCache()
+
+      new Processing(entity, "data.parquet").Process(Full)
+
+      assert(ids(output) === Set(1, 2))
+    } finally dropTestDatabase(testId)
   }
 
   // ---- Partition overwrite mode and liquid clustering (#80) ----
@@ -719,15 +832,21 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
     }
   }
 
-  test("Full load onto an existing view behaves as before") {
+  test("Full load onto an existing view throws and leaves the view and its source") {
     val testId = uniqueId("view_target")
     val (entity, output, paths) = createTestEntity(2206, testId, useCatalog = true)
     try {
       spark.sql(s"CREATE DATABASE `test_db_$testId`")
-      spark.sql(s"CREATE VIEW ${sqlName(output)} AS SELECT 1 AS ID")
+      val source = s"test_db_$testId.view_source"
+      spark.range(1, 2).toDF("ID").write.format("delta").saveAsTable(source)
+      spark.sql(s"CREATE VIEW ${sqlName(output)} AS SELECT ID FROM $source")
       writeRegionSlice(paths, "one.parquet", Seq((5, "A")), testId)
-      new Processing(entity, "one.parquet").Process(Full)
-      assert(ids(output) === Set(5))
+      intercept[NotADeltaTableException] {
+        new Processing(entity, "one.parquet").Process(Full)
+      }
+      assert(spark.catalog.getTable(sqlName(output)).tableType === "VIEW")
+      assert(ids(output) === Set(1))
+      assert(spark.read.table(source).count() === 1)
     } finally dropTestDatabase(testId)
   }
 
@@ -783,6 +902,28 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
 
     test(s"A shadowing temp view does not change the mode of an unpartitioned table ($database)") {
       assert(loadWithShadowingView(partitionedTable = false, database) === ((static, Set(3))))
+    }
+  }
+
+  test("A shadowing temp view does not stand in for the destination of an empty slice") {
+    val testId = uniqueId("shadow_empty")
+    val table = s"shadow_$testId"
+    val silver = Seq(s""" "silver_table": "$table" """)
+    val (entity, _, paths) = createTestEntity(2209, testId, entitySettings = silver)
+    try {
+      writeSlice(paths, "data.parquet", Seq(1, 2), testId)
+      writeEmptySlice(paths, "empty.parquet")
+      new Processing(entity, "data.parquet").Process(Full)
+      spark.range(0).createOrReplaceTempView(table)
+
+      intercept[EmptyFullLoadException] {
+        new Processing(entity, "empty.parquet").Process(Full)
+      }
+      assert(spark.read.table(s"spark_catalog.default.$table").count() === 2)
+    } finally {
+      spark.catalog.dropTempView(table)
+      spark.sql(s"DROP TABLE IF EXISTS spark_catalog.default.$table")
+      ()
     }
   }
 
