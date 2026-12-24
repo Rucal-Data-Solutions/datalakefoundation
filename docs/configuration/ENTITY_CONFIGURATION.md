@@ -243,7 +243,7 @@ Defined in each entity's `settings` block (overrides connection settings):
 | `silver_table` | Entity | Unity Catalog table name for silver |
 | `output_method` | Environment/Entity | Output type: `paths` or `catalog` |
 | `delete_missing` | Entity | Enable delete inference (see [Delete Inference](../processing/DELETE_INFERENCE.md)) |
-| `allow_empty_full_load` | Connection/Entity | Allow a `full` load with an empty slice to overwrite a destination that still holds rows. Boolean, default `false`. The entity value overrides the connection value. See [Empty slices](../processing/PROCESSING_STRATEGIES.md#empty-slices) |
+| `allow_empty_full_load` | Connection/Entity | Accept an empty slice on a `full` load when the destination still holds rows. An unpartitioned destination is emptied, a partitioned one keeps its rows. Boolean, default `false`. The entity value overrides the connection value. See [Empty slices](../processing/PROCESSING_STRATEGIES.md#empty-slices) |
 
 Example: a source that is legitimately empty at times (for instance a table that is cleared after each export) can opt in on the entity:
 

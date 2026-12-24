@@ -118,6 +118,13 @@ final object Full extends ProcessStrategy {
       case TableLocation(name) => s"table '$name'"
     }
 
+    val entityPartitions = processing.getEntity.getPartitionColumns
+
+    // A destination that is still partitioned counts too: static mode would drop the partitions
+    // that are absent from the slice. Lazy, so the catalog is asked at most once.
+    lazy val partitioned =
+      entityPartitions.nonEmpty || destinationIsPartitioned(processing.destination)
+
     // Only an empty slice needs the row check on the destination.
     if (recordCount == 0) {
       // Qualified, or a temp view of the same name would answer for the destination.
@@ -129,15 +136,20 @@ final object Full extends ProcessStrategy {
         if (!processing.allowEmptyFullLoad) {
           throw EmptyFullLoadException(
             s"Entity ${processing.entity_id} (${processing.getEntity.Name}): slice " +
-              s"'${processing.sliceName}' contains no rows. A full load would overwrite " +
-              s"$target, which still holds data. Nothing was written. If empty slices are " +
+              s"'${processing.sliceName}' contains no rows, while $target still holds data. " +
+              "The full load is refused. Nothing was written. If empty slices are " +
               "expected for this entity, set \"allow_empty_full_load\": true in the entity " +
               "or connection settings."
           )
         }
+        // Worded conditionally: a failed lookup also counts as partitioned.
+        val effect =
+          if (partitioned)
+            s"overwriting only the partitions of $target that are present in the slice. An " +
+              "empty slice has none, so a partitioned table keeps its existing rows."
+          else s"overwriting $target with 0 rows."
         logger.warn(
-          s"Empty slice '${processing.sliceName}' with allow_empty_full_load enabled: " +
-            s"overwriting $target with 0 rows."
+          s"Empty slice '${processing.sliceName}' with allow_empty_full_load enabled: $effect"
         )
       } else {
         logger.info(
@@ -147,28 +159,18 @@ final object Full extends ProcessStrategy {
       }
     }
 
-    val part_values: List[String] =
-      datalake_source.partition_columns.getOrElse(List.empty).map(_._1)
-
-    if(part_values.length > 0){
-      logger.debug(s"Defined partitions: ${part_values.mkString(", ")}")
-    }
-    else {
-      logger.debug(s"No partitions defined")
+    if (entityPartitions.nonEmpty) {
+      logger.debug(s"Defined partitions: ${entityPartitions.mkString(", ")}")
+    } else {
+      logger.debug("No partitions defined")
     }
 
-    val entityPartitions = processing.getEntity.getPartitionColumns
-
-    // Dynamic mode is refused on liquid clustered tables, so it is only used where it matters. A
-    // destination that is still partitioned matters too: static would drop the partitions that
-    // are absent from the slice. Always set explicitly, otherwise
-    // spark.sql.sources.partitionOverwriteMode applies.
-    val mode =
-      if (entityPartitions.nonEmpty || destinationIsPartitioned(processing.destination)) "dynamic"
-      else "static"
+    // Dynamic mode is refused on liquid clustered tables, so it is only used where it matters.
+    // Always set explicitly, otherwise spark.sql.sources.partitionOverwriteMode applies.
+    val mode = if (partitioned) "dynamic" else "static"
 
     val writer = source.write
-      .partitionBy(part_values: _*)
+      .partitionBy(entityPartitions: _*)
       .mode(SaveMode.Overwrite)
       .option("partitionOverwriteMode", mode)
 

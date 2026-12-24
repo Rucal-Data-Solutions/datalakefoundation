@@ -6,8 +6,8 @@
 
 A `full` load that receives an empty slice (no rows, or a slice that is missing) now refuses to overwrite a destination that still holds rows. The run fails with `EmptyFullLoadException`, which names the entity, the slice and the destination. Nothing is written and the watermark is not advanced.
 
-- **New setting `allow_empty_full_load`** (boolean, default `false`), configurable on the connection or the entity. The entity value wins. When enabled, an empty slice overwrites the destination with 0 rows and a warning is logged. A value that is not a valid boolean counts as `false`.
-- **First run or empty destination:** unchanged. An empty table is written.
+- **New setting `allow_empty_full_load`** (boolean, default `false`), configurable on the connection or the entity. The entity value wins. When enabled, the load succeeds and a warning is logged: an unpartitioned destination is overwritten with 0 rows, a partitioned destination keeps its rows because an empty slice contains no partitions to replace. A value that is not a valid boolean counts as `false`.
+- **First run or empty destination:** an empty table is written. For an entity with `partition` columns it is now partitioned; before, it was created without partitions, or the load failed in a Unity Catalog schema with automatic liquid clustering.
 - **Merge and Historic:** unchanged. On an existing destination an empty slice is a no-op. On a first run they behave as a full load and create an empty table. They ignore `allow_empty_full_load`.
 - **Log message:** the warning for an empty slice now reads `Slice '<name>' not found or empty`.
 
@@ -18,6 +18,7 @@ A `full` load that receives an empty slice (no rows, or a slice that is missing)
 | **Entities whose source can legitimately be empty** | Full loads of these entities will start failing once the destination holds rows. Set `allow_empty_full_load` to `true` on the entity or its connection to keep the previous behavior. |
 | **Destinations that are existing non-Delta tables or views** | Runs against these destinations will fail. Drop or migrate the table to Delta, drop the view, or point the entity at a different destination. |
 | **Log monitoring** | If you alert on the old message `Slice contains no data (RowCount=0)`, update it to `Slice '<name>' not found or empty`. |
+| **Tables created from an empty first slice** | Earlier versions created these without partitions, also for entities with `partition` columns. Recreate such tables to get them partitioned. Until then full loads of them fail with `PartitionMismatchException`, while merge and historic keep loading them unpartitioned. |
 | **Liquid clustering and partitioning** | No configuration changes are needed. |
 
 ### Existing non-Delta catalog tables are no longer overwritten

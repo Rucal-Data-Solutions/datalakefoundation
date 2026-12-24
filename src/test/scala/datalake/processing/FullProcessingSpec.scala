@@ -68,7 +68,8 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
       bronzeTable: Option[String] = None,
       partitionOnSource: Boolean = false,
       processType: String = "full",
-      environment: Option[Environment] = None
+      environment: Option[Environment] = None,
+      extraColumns: Seq[String] = Seq.empty
   ): (Entity, Output, Paths) = {
     val partitionColumn = if (hasPartition) """
       {
@@ -118,6 +119,7 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
           "watermark": [],
           "columns": [
             ${partitionColumn}
+            ${extraColumns.map(_ + ",").mkString}
             {
               "name": "ID",
               "fieldroles": ["businesskey"]
@@ -797,6 +799,158 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
 
     assert(ex.getMessage.contains("schema mismatch"))
     assert(ids(output) === Set(1, 2))
+  }
+
+  // ---- Empty slices and partitioned destinations (#84, #89) ----
+
+  private def warningsOf(body: => Unit): Seq[String] = {
+    import org.apache.logging.log4j.LogManager
+    import org.apache.logging.log4j.core.{ LogEvent, Logger => CoreLogger }
+    import org.apache.logging.log4j.core.appender.AbstractAppender
+    import org.apache.logging.log4j.core.config.Property
+
+    val messages = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val appender =
+      new AbstractAppender("FullWarnings", null, null, true, Property.EMPTY_ARRAY) {
+        override def append(event: LogEvent): Unit = {
+          messages.add(event.getMessage.getFormattedMessage)
+          ()
+        }
+      }
+    val logger = LogManager.getLogger(Full.getClass).asInstanceOf[CoreLogger]
+    appender.start()
+    logger.addAppender(appender)
+    try body
+    finally {
+      logger.removeAppender(appender)
+      appender.stop()
+    }
+    messages.toArray(Array.empty[String]).toSeq.filter(_.startsWith("Empty slice"))
+  }
+
+  private val allowEmpty = Seq(""""allow_empty_full_load": true""")
+
+  private def regions(output: Output): Set[(Int, String)] =
+    readSilver(output).select("ID", "region").collect()
+      .map(row => (row.get(0).toString.toInt, row.getString(1))).toSet
+
+  Seq(false, true).foreach { useCatalog =>
+    val location = if (useCatalog) "table" else "path"
+
+    Seq("full", "merge", "historic").foreach { processType =>
+      test(s"Empty first slice of $processType creates a partitioned table ($location)") {
+        val testId = uniqueId(s"empty_first_${processType}_$location")
+        val (entity, output, paths) = createTestEntity(
+          2300, testId, useCatalog = useCatalog, partitionOnSource = true,
+          processType = processType)
+        try {
+          assert(entity.ProcessType.Name === processType)
+          writeRegionSlice(paths, "empty.parquet", Seq.empty, testId)
+          writeRegionSlice(paths, "data.parquet", Seq((1, "A"), (2, "B")), testId)
+
+          new Processing(entity, "empty.parquet").Process()
+          assert(silverDetail(output, "partitionColumns") === Seq("region"))
+          assert(readSilver(output).count() === 0)
+
+          new Processing(entity, "data.parquet").Process()
+          assert(silverDetail(output, "partitionColumns") === Seq("region"))
+          assert(regions(output) === Set((1, "A"), (2, "B")))
+        } finally dropTestDatabase(testId)
+      }
+    }
+
+    test(s"Empty first slice keeps the order of several partition columns ($location)") {
+      val testId = uniqueId(s"empty_first_two_$location")
+      val (entity, output, paths) = createTestEntity(
+        2304, testId, useCatalog = useCatalog, partitionOnSource = true,
+        extraColumns = Seq("""{"name": "test_id", "fieldroles": ["partition"]}"""))
+      try {
+        writeRegionSlice(paths, "empty.parquet", Seq.empty, testId)
+        writeRegionSlice(paths, "data.parquet", Seq((1, "A"), (2, "B")), testId)
+
+        new Processing(entity, "empty.parquet").Process(Full)
+        assert(silverDetail(output, "partitionColumns") === Seq("region", "test_id"))
+
+        new Processing(entity, "data.parquet").Process(Full)
+        assert(silverDetail(output, "partitionColumns") === Seq("region", "test_id"))
+        assert(regions(output) === Set((1, "A"), (2, "B")))
+      } finally dropTestDatabase(testId)
+    }
+
+    Seq(true, false).foreach { entityPartitioned =>
+      val who = if (entityPartitioned) "partitioned" else "unpartitioned"
+
+      test(s"Allowed empty slice keeps a partitioned table, $who entity ($location)") {
+        val testId = uniqueId(s"allowed_${who}_$location")
+        val (creator, output, paths) = createTestEntity(
+          2301, testId, useCatalog = useCatalog, partitionOnSource = true,
+          entitySettings = allowEmpty)
+        val (entity, _, _) = createTestEntity(
+          2301, testId, useCatalog = useCatalog, partitionOnSource = entityPartitioned,
+          entitySettings = allowEmpty)
+        try {
+          writeRegionSlice(paths, "data.parquet", Seq((1, "A"), (2, "B")), testId)
+          writeRegionSlice(paths, "empty.parquet", Seq.empty, testId)
+          writeRegionSlice(paths, "next.parquet", Seq((3, "B")), testId)
+          new Processing(creator, "data.parquet").Process(Full)
+
+          val warnings = warningsOf {
+            new Processing(entity, "empty.parquet").Process(Full)
+            ()
+          }
+          assert(regions(output) === Set((1, "A"), (2, "B")))
+          assert(warnings.size === 1)
+          assert(warnings.head.contains("a partitioned table keeps its existing rows"))
+          assert(!warnings.head.contains("0 rows"))
+
+          new Processing(entity, "next.parquet").Process(Full)
+          assert(regions(output) === Set((1, "A"), (3, "B")))
+          assert(silverDetail(output, "partitionColumns") === Seq("region"))
+        } finally dropTestDatabase(testId)
+      }
+    }
+
+    // Such a table could be left behind by an empty first slice in earlier versions.
+    Seq(Seq((1, "A"), (2, "B")), Seq.empty[(Int, String)]).foreach { rows =>
+      test(s"Empty slice of a partitioned entity onto an unpartitioned table with " +
+        s"${rows.size} rows reports a partition mismatch ($location)") {
+        val testId = uniqueId(s"legacy_${rows.size}_$location")
+        val (creator, output, paths) =
+          createTestEntity(2302, testId, useCatalog = useCatalog, entitySettings = allowEmpty)
+        val (entity, _, _) = createTestEntity(
+          2302, testId, useCatalog = useCatalog, partitionOnSource = true,
+          entitySettings = allowEmpty)
+        try {
+          writeRegionSlice(paths, "data.parquet", rows, testId)
+          writeRegionSlice(paths, "empty.parquet", Seq.empty, testId)
+          new Processing(creator, "data.parquet").Process(Full)
+          val version = spark.sql(s"DESCRIBE HISTORY ${sqlName(output)}").count()
+
+          intercept[PartitionMismatchException] {
+            new Processing(entity, "empty.parquet").Process(Full)
+          }
+          assert(regions(output) === rows.toSet)
+          assert(spark.sql(s"DESCRIBE HISTORY ${sqlName(output)}").count() === version)
+        } finally dropTestDatabase(testId)
+      }
+    }
+  }
+
+  test("The warning for an emptied unpartitioned table says 0 rows") {
+    val testId = uniqueId("allowed_warning")
+    val (entity, output, paths) = createTestEntity(2303, testId, entitySettings = allowEmpty)
+    writeSlice(paths, "data.parquet", Seq(1, 2), testId)
+    writeEmptySlice(paths, "empty.parquet")
+    new Processing(entity, "data.parquet").Process(Full)
+
+    val warnings = warningsOf {
+      new Processing(entity, "empty.parquet").Process(Full)
+      ()
+    }
+
+    assert(readSilver(output).count() === 0)
+    assert(warnings.size === 1)
+    assert(warnings.head.contains("with 0 rows"))
   }
 
   test("Partition mismatch is recognised by its text or code, also when nested in a cause") {
