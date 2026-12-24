@@ -14,11 +14,72 @@ import org.apache.spark.sql.SaveMode
 
 import org.apache.spark.sql.streaming.StreamingQuery
 
+import scala.util.control.NonFatal
+
 import datalake.core._
 import datalake.metadata._
 import datalake.log.{DatalakeLogManager, ProcessingSummary}
 
 final object Full extends ProcessStrategy {
+
+  // Ways a write reports that the existing destination is not partitioned as requested: the
+  // text is used for paths, and by Databricks for tables as well; the codes are for liquid
+  // clustered tables. The text has no error code of its own: its legacy code also covers schema
+  // mismatches.
+  private val partitionMismatchMarkers = Seq(
+    "Partition columns do not match the partition columns of the table",
+    "DELTA_CLUSTERING_REPLACE_TABLE_WITH_PARTITIONED_TABLE",
+    "DELTA_CLUSTERING_WITH_DYNAMIC_PARTITION_OVERWRITE"
+  )
+
+  private[processing] def isPartitionMismatch(error: Throwable): Boolean =
+    Iterator
+      .iterate(Option(error))(_.flatMap(e => Option(e.getCause)))
+      .takeWhile(_.isDefined)
+      .take(20) // guards against a cyclic cause chain
+      .flatten
+      .flatMap(e => Option(e.getMessage))
+      .exists(message => partitionMismatchMarkers.exists(marker => message.contains(marker)))
+
+  // In catalog calls a temp view, or a table of the same name in spark_catalog, can answer for a
+  // one or two part name while saveAsTable writes to the current catalog. So ask for the fully
+  // qualified name. currentDatabase is already quoted if needed.
+  private def qualifiedName(table: String)(implicit spark: SparkSession): String = {
+    def catalog = s"`${spark.catalog.currentCatalog().replace("`", "``")}`"
+    table.split("\\.").length match {
+      case 1 => s"$catalog.${spark.catalog.currentDatabase}.$table"
+      case 2 => s"$catalog.$table"
+      case _ => table
+    }
+  }
+
+  // Catalog metadata only: DESCRIBE DETAIL would start Spark jobs over the Delta log.
+  private[processing] def destinationIsPartitioned(
+      destination: OutputLocation
+  )(implicit spark: SparkSession): Boolean = {
+    def hasPartitions(name: String): Boolean =
+      spark.catalog.listColumns(name).collect().exists(_.isPartition)
+
+    try
+      destination match {
+        case PathLocation(path) =>
+          DeltaTable.isDeltaTable(spark, path) &&
+          hasPartitions(s"delta.`${path.replace("`", "``")}`")
+        case TableLocation(table) =>
+          val name = qualifiedName(table)
+          spark.catalog.tableExists(name) && hasPartitions(name)
+      }
+    catch {
+      // When the answer cannot be determined, assume partitioned: dynamic mode never removes
+      // more than static, and the load must not fail on the lookup.
+      case NonFatal(e) =>
+        logger.warn(
+          s"Could not determine the partitioning of $destination, using dynamic " +
+            s"partition overwrite: ${e.getMessage}"
+        )
+        true
+    }
+  }
 
   def Process(
       processing: Processing
@@ -29,12 +90,13 @@ final object Full extends ProcessStrategy {
     val source: DataFrame = datalake_source.source_df
     val recordCount = source.count()
 
-    // Only an empty slice needs a look at the destination; the happy path stays untouched.
+    val target = processing.destination match {
+      case PathLocation(path)  => s"path '$path'"
+      case TableLocation(name) => s"table '$name'"
+    }
+
+    // Only an empty slice needs the row check on the destination.
     if (recordCount == 0) {
-      val target = processing.destination match {
-        case PathLocation(path)  => s"path '$path'"
-        case TableLocation(name) => s"table '$name'"
-      }
       if (destinationHasRows(processing.destination)) {
         if (!processing.allowEmptyFullLoad) {
           throw EmptyFullLoadException(
@@ -67,16 +129,22 @@ final object Full extends ProcessStrategy {
       logger.debug(s"No partitions defined")
     }
 
+    val entityPartitions = processing.getEntity.getPartitionColumns
+
+    // Dynamic mode is refused on liquid clustered tables, so it is only used where it matters. A
+    // destination that is still partitioned matters too: static would drop the partitions that
+    // are absent from the slice. Always set explicitly, otherwise
+    // spark.sql.sources.partitionOverwriteMode applies.
+    val mode =
+      if (entityPartitions.nonEmpty || destinationIsPartitioned(processing.destination)) "dynamic"
+      else "static"
+
     val writer = source.write
       .partitionBy(part_values: _*)
       .mode(SaveMode.Overwrite)
-      .options(
-      Map[String, String](
-        ("partitionOverwriteMode", "dynamic")
-      )
-      )
+      .option("partitionOverwriteMode", mode)
 
-    processing.destination match {
+    def write(): Unit = processing.destination match {
       case PathLocation(path) => 
         logger.info(s"Writing to path: $path")
         writer.delta(path)
@@ -95,6 +163,23 @@ final object Full extends ProcessStrategy {
         
         // Use format("delta") to ensure we create a Delta table, not a regular Hive table
         writer.format("delta").saveAsTable(table)
+    }
+
+    try write()
+    catch {
+      case e: Exception if entityPartitions.nonEmpty && isPartitionMismatch(e) =>
+        val error = PartitionMismatchException(
+          s"Entity ${processing.entity_id} (${processing.getEntity.Name}): $target is not " +
+            "partitioned the way the entity asks (partition column(s) " +
+            s"${entityPartitions.mkString(", ")}), and a load cannot change that. No data was " +
+            "written. Either make the 'partition' roles of the entity match the table, or " +
+            "recreate the table so that it is partitioned by these columns. On Databricks, new " +
+            "Unity Catalog schemas cluster unpartitioned tables by default " +
+            "(defaultClusterByAuto), and liquid clustering cannot be combined with " +
+            s"partitioning. Cause: ${e.getMessage}"
+        )
+        error.initCause(e)
+        throw error
     }
 
     val summary = ProcessingSummary(
