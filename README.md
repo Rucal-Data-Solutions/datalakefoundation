@@ -166,6 +166,7 @@ Datalake Foundation is upgraded to Scala 2.13 for Databricks Runtime 17.3 LTS
 - Your custom libraries are also built for Scala 2.13.
 - Spark and Delta versions on your cluster match the requirements.
 - You rebuild JARs that were compiled for Scala 2.12.
+- You decide on ANSI mode before the first load. It is on by default on Databricks Runtime 17.3, which can change source hashes and primary keys, and make loads fail on values that do not fit the configured data type. Set `spark.sql.ansi.enabled` to `false` to keep it off. See the [release notes](RELEASE_NOTES.md#ansi-mode-when-moving-to-databricks-runtime-173).
 
 ## 9. Summary
 

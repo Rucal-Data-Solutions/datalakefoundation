@@ -1,6 +1,10 @@
 # Datalake Foundation Release Notes
 
-## v1.8.0
+## v1.7.5
+
+This is an interim release. It makes loads safer, but it also changes behavior: some loads that used to overwrite data now fail. Read the migration notes before you upgrade.
+
+The way source hashes are calculated does not change in this release. A later release (1.8.0 or 2.0.0) is planned to change it, together with an automatic migration of existing tables.
 
 ### Full load no longer overwrites data with an empty slice
 
@@ -20,6 +24,24 @@ A `full` load that receives an empty slice (no rows, or a slice that is missing)
 | **Log monitoring** | If you alert on the old message `Slice contains no data (RowCount=0)`, update it to `Slice '<name>' not found or empty`. |
 | **Tables created from an empty first slice** | Earlier versions created these without partitions, also for entities with `partition` columns. Recreate such tables to get them partitioned. Until then full loads of them fail with `PartitionMismatchException`, while merge and historic keep loading them unpartitioned. |
 | **Liquid clustering and partitioning** | No configuration changes are needed. |
+| **Moving to Databricks Runtime 17.3 or Spark 4** | Decide on `spark.sql.ansi.enabled` before the first load. See [ANSI mode](#ansi-mode-when-moving-to-databricks-runtime-173). |
+
+### ANSI mode when moving to Databricks Runtime 17.3
+
+Spark 4, and with it Databricks Runtime 17.3, enables ANSI mode by default. Databricks Runtime 16.4 clusters have it off by default. This is a runtime setting, not a change in this release, but it affects existing Silver tables:
+
+- **Source hashes can change.** Some decimals are written differently as text. Zero in a `decimal(38,18)` column was `0E-18` and becomes `0.000000000000000000`. Rows with such values get a different `SourceHash`, although the data is the same. The first time such a row is in a slice again, **Historic** adds a new version of it and **Merge** updates it.
+- **Primary keys can change.** The same applies to a decimal column with the `businesskey` role. A row with such a value in its key is no longer recognized: **Merge** and **Historic** insert it a second time next to the existing row.
+- **Loads can fail on values that do not fit.** A value that cannot be converted to the configured `datatype` used to become `NULL` or a wrong number without a message. With ANSI mode the load fails, for example with `CAST_INVALID_INPUT` or `CAST_OVERFLOW`, and nothing is written.
+- **Expressions can fail.** Calculated columns and transformations that divide by zero or convert invalid text now fail instead of returning `NULL`. Use `try_divide` or `try_cast` where `NULL` is the intended result.
+
+To keep ANSI mode off, set this in the Spark config of the cluster or job:
+
+```
+spark.sql.ansi.enabled false
+```
+
+Set it before the first load on the new runtime. If you already load your tables with ANSI mode on, for example with 1.6 or 1.7 on Databricks Runtime 17.3, leave it on. Switching it off changes the hashes and keys back.
 
 ### Existing non-Delta catalog tables are no longer overwritten
 
