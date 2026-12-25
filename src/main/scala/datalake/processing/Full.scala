@@ -109,8 +109,15 @@ final object Full extends ProcessStrategy {
     // First, so that a refused load reads, writes and creates nothing.
     refuseNonDeltaDestination(processing.destination)
 
-    val datalake_source = processing.getSource
-    val source: DataFrame = datalake_source.source_df
+    // A full load compares nothing, so it needs no legacy forms of the hash.
+    processing.withHashedSource(compareHashes = false)(hashed => load(processing, hashed.rows))
+  }
+
+  private def load(processing: Processing, source: DataFrame)(implicit
+      spark: SparkSession
+  ): Option[StreamingQuery] = {
+    implicit val env: Environment = processing.environment
+
     val recordCount = source.count()
 
     val target = processing.destination match {

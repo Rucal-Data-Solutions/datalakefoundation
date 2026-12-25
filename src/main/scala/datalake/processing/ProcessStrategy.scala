@@ -4,6 +4,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{ DataFrame, Column, SaveMode, Row, SparkSession, Dataset }
 
+import scala.collection.immutable.ListMap
 import scala.util.{ Try, Success, Failure }
 import java.util.TimeZone
 import java.time.LocalDateTime
@@ -195,6 +196,104 @@ abstract class ProcessStrategy {
     }
 
     condition
+  }
+
+  /** What a merge writes on update and on insert, instead of `*`: the merge source also has
+    * helper columns that must not reach the target.
+    */
+  private[processing] case class MergeAssignments(
+      update: Map[String, Column],
+      insert: Map[String, Column]
+  )
+
+  /** Explicit assignments that behave as `UPDATE SET *` and `INSERT *` do.
+    *
+    * Without autoMerge every target column is written, so a column that is missing from the source
+    * fails the merge before it writes, and new source columns are left out. With autoMerge new
+    * source columns are added, missing ones are left alone, and an update goes into structs field
+    * by field: fields missing from the source keep their value and new ones are added. Arrays and
+    * maps are assigned as a whole.
+    */
+  private[processing] def mergeAssignments(
+      source: DataFrame,
+      target: StructType,
+      sourceAlias: String
+  )(implicit spark: SparkSession): MergeAssignments = {
+    def flag(key: String): Boolean = spark.conf.get(key, "false").toBoolean
+
+    val autoMerge     = flag("spark.databricks.delta.schema.autoMerge.enabled")
+    val caseSensitive = flag("spark.sql.caseSensitive")
+
+    def same(a: String, b: String): Boolean =
+      if (caseSensitive) a == b else a.equalsIgnoreCase(b)
+
+    def quoted(name: String): String = s"`${name.replace("`", "``")}`"
+
+    def fromSource(path: Seq[String]): Column =
+      col((sourceAlias +: path.map(quoted)).mkString("."))
+
+    def assignment(targetPath: Seq[String], sourcePath: Seq[String]): (String, Column) =
+      targetPath.map(quoted).mkString(".") -> fromSource(sourcePath)
+
+    // Target fields go by the names of the target, new ones by those of the source.
+    def updates(
+        targetType: DataType,
+        sourceType: DataType,
+        targetPath: Seq[String],
+        sourcePath: Seq[String]
+    ): Seq[(String, Column)] =
+      (targetType, sourceType) match {
+        case (t: StructType, s: StructType) if autoMerge =>
+          val existing = t.fields.toSeq.flatMap { child =>
+            s.fields.find(f => same(f.name, child.name)).toSeq.flatMap { sourceChild =>
+              updates(
+                child.dataType,
+                sourceChild.dataType,
+                targetPath :+ child.name,
+                sourcePath :+ sourceChild.name
+              )
+            }
+          }
+          val added = s.fields.toSeq
+            .filterNot(f => t.fields.exists(child => same(child.name, f.name)))
+            .map(f => assignment(targetPath :+ f.name, sourcePath :+ f.name))
+          existing ++ added
+        case _ => Seq(assignment(targetPath, sourcePath))
+      }
+
+    val matched = target.fields.toSeq.map { targetField =>
+      targetField -> source.schema.fields.find(f => same(f.name, targetField.name))
+    }
+    val absent =
+      if (autoMerge) Nil
+      else
+        matched.collect { case (field, None) =>
+          quoted(field.name) -> fromSource(Seq(field.name))
+        }
+    val added =
+      if (autoMerge)
+        source.columns.toSeq
+          .filterNot(name => target.fieldNames.exists(same(_, name)))
+          .map(name => quoted(name) -> fromSource(Seq(name)))
+      else Nil
+
+    val update = matched.collect { case (targetField, Some(sourceField)) =>
+      updates(
+        targetField.dataType,
+        sourceField.dataType,
+        Seq(targetField.name),
+        Seq(sourceField.name)
+      )
+    }.flatten
+    val insert = matched.collect { case (targetField, Some(sourceField)) =>
+      assignment(Seq(targetField.name), Seq(sourceField.name))
+    }
+
+    // A ListMap keeps the order, which is the order in which new columns are added.
+    MergeAssignments(
+      ListMap.from(update ++ absent ++ added),
+      ListMap.from(insert ++ absent ++ added)
+    )
   }
 
   def Process(
