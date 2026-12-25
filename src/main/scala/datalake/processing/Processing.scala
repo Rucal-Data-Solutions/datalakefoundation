@@ -8,9 +8,10 @@ import org.apache.spark.sql.{ DataFrame, Column, SaveMode, Row, SparkSession, Da
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.broadcast.Broadcast
 
+import scala.collection.immutable.ListMap
 import scala.util.{ Try, Success, Failure }
 
-import java.util.TimeZone
+import java.util.{ Locale, TimeZone }
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.sql.Timestamp
@@ -29,6 +30,20 @@ case class DatalakeSource(
     partition_columns: Option[List[(String, Any)]],
     current_watermark_values: Option[Array[(Watermark, Any)]]
 )
+
+/** The source of a core strategy. `source.source_df` is the cached frame, with the current
+  * `SourceHash` and, when the strategy compares hashes, one helper column per legacy form of it.
+  * A source that delivers its own `SourceHash` has none.
+  */
+private[processing] final case class HashedSource(
+    source: DatalakeSource,
+    hashColumn: String,
+    legacyColumns: Seq[String]
+) {
+  /** The rows to write: the helper columns must never reach the destination. */
+  lazy val rows: DataFrame = source.source_df.drop(legacyColumns: _*)
+}
+
 case class DuplicateBusinesskeyException(message: String) extends DatalakeException(message, Level.ERROR)
 case class NotADeltaTableException(message: String) extends DatalakeException(message, Level.ERROR)
 case class EmptyFullLoadException(message: String) extends DatalakeException(message, Level.ERROR)
@@ -60,6 +75,9 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
 
   // Memoization for getSource to prevent creating multiple cached DataFrames
   private var _cachedSource: Option[DatalakeSource] = None
+
+  // The source of the core strategy that ran last, kept for its watermark values.
+  private var _coreSource: Option[DatalakeSource] = None
 
   private[processing] var startTimeMs: Long = 0
 
@@ -101,11 +119,19 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
       df: DataFrame,
       filename: String,
       skipCache: Boolean = false
+  ): DataFrame =
+    transformSlice(df, filename, skipCache, addLegacySourceHash)
+
+  private def transformSlice(
+      df: DataFrame,
+      filename: String,
+      skipCache: Boolean,
+      addSourceHash: DataFrame => DataFrame
   ): DataFrame = {
     val transformed = df
       .transform(injectTransformations)
       .transform(addCalculatedColumns)
-      .transform(calculateSourceHash)
+      .transform(addSourceHash)
       .transform(addTemporalTrackingColumns)
       .transform(addFilenameColumn(_, filename))
       .transform(addPrimaryKey)
@@ -118,53 +144,90 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     if (skipCache) transformed else transformed.cache()
   }
 
-  def getSource: DatalakeSource = {
+  /** The source with the `SourceHash` of the released versions, cached. Strategies outside the
+    * core use this one; unpersisting its frame releases the cache.
+    */
+  def getSource: DatalakeSource =
     _cachedSource.getOrElse {
-      logger.debug(
-        s"getSource called by ${Thread.currentThread().getName}" +
-          " - computing source"
-      )
-
-      val filenameField = s"${environment.SystemFieldPrefix}source_filename"
-
-      val dfSlice = ioLocations.bronze match {
-        case PathLocation(path) =>
-          spark.read.parquet(s"$path/$sliceFile")
-        case TableLocation(table) =>
-          val bronzeTable = spark.read.table(table)
-          if (Utils.hasColumn(bronzeTable, filenameField)) {
-            bronzeTable.filter(col(filenameField) === sliceFile)
-          } else {
-            logger.warn(
-              s"Bronze table is missing column '$filenameField' for slice filtering. " +
-              s"Processing entire table."
-            )
-            bronzeTable
-          }
-      }
-
-      val transformedDF = applyTransforms(dfSlice, sliceFile)
-
-      // Now trigger actions after all transformations are done
-      if (transformedDF.isEmpty) {
-        logger.warn(s"Slice '$sliceFile' not found or empty (RowCount=0)")
-      }
-
-      val new_watermark_values =
-        getWatermarkValues(transformedDF, watermarkColumns)
-      val current_watermark_values =
-        getCurrentWatermarkValues(watermarkColumns)
-      val part_values = getPartitionValues(transformedDF)
-
-      val source = new DatalakeSource(
-        transformedDF,
-        new_watermark_values,
-        part_values,
-        current_watermark_values
-      )
+      val source = readSource(applyTransforms(_, sliceFile))
       _cachedSource = Some(source)
       source
     }
+
+  /** Runs a core strategy on its own source, with the current hash, and releases it afterwards.
+    * The legacy forms are only computed for a strategy that compares with stored hashes.
+    */
+  private[processing] def withHashedSource[T](compareHashes: Boolean)(
+      use: HashedSource => T
+  ): T = {
+    var legacyColumns = Seq.empty[String]
+    val source = readSource(
+      transformSlice(
+        _,
+        sliceFile,
+        skipCache = false,
+        input => {
+          val (hashed, legacy) = addCurrentSourceHash(input, compareHashes)
+          legacyColumns = legacy
+          hashed
+        }
+      )
+    )
+    _coreSource = Some(source)
+    try use(HashedSource(source, sourceHashField, legacyColumns))
+    finally release(source.source_df)
+  }
+
+  // With a hash that the source delivers, both sources are the same cached data.
+  private def release(frame: DataFrame): Unit =
+    if (!_cachedSource.exists(_.source_df.sameSemantics(frame))) {
+      frame.unpersist()
+      ()
+    }
+
+  private def readSource(transform: DataFrame => DataFrame): DatalakeSource = {
+    logger.debug(
+      s"getSource called by ${Thread.currentThread().getName}" +
+        " - computing source"
+    )
+
+    val filenameField = s"${environment.SystemFieldPrefix}source_filename"
+
+    val dfSlice = ioLocations.bronze match {
+      case PathLocation(path) =>
+        spark.read.parquet(s"$path/$sliceFile")
+      case TableLocation(table) =>
+        val bronzeTable = spark.read.table(table)
+        if (Utils.hasColumn(bronzeTable, filenameField)) {
+          bronzeTable.filter(col(filenameField) === sliceFile)
+        } else {
+          logger.warn(
+            s"Bronze table is missing column '$filenameField' for slice filtering. " +
+            s"Processing entire table."
+          )
+          bronzeTable
+        }
+    }
+
+    val transformedDF = transform(dfSlice)
+
+    // Now trigger actions after all transformations are done
+    if (transformedDF.isEmpty) {
+      logger.warn(s"Slice '$sliceFile' not found or empty (RowCount=0)")
+    }
+
+    val new_watermark_values =
+      getWatermarkValues(transformedDF, watermarkColumns)
+    val current_watermark_values =
+      getCurrentWatermarkValues(watermarkColumns)
+    val part_values = getPartitionValues(transformedDF)
+
+    new DatalakeSource(
+      transformedDF,
+      new_watermark_values,
+      part_values,
+      current_watermark_values
+    )
   }
 
   private def getWatermarkValues(slice: DataFrame, wm_columns: Array[Watermark]): Option[Array[(Watermark, Any)]] = {
@@ -202,30 +265,49 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     }
   }
 
-  /**
-    * Calculates the source hash for the input dataset.
-    *
-    * If the input dataset does not have a column named "SourceHash", this method adds the column
-    * and calculates the hash value based on the concatenation of all columns in the dataset.
-    * The hash value is calculated using the SHA-256 algorithm.
-    *
-    * @param input The input dataset to calculate the source hash for.
-    * @return The input dataset with the "SourceHash" column added, if it didn't exist.
-    **/
-  private def calculateSourceHash(input: Dataset[Row])(implicit env: Environment): Dataset[Row] ={
-    val hashfield = s"${env.SystemFieldPrefix}SourceHash"
-    if (Utils.hasColumn(input, hashfield) == false) {
-      val nonSystemColumns = {
-        // If prefix is empty, filter out known system column names
-        val systemColumnNames = Set(s"${env.SystemFieldPrefix}source_filename", s"${env.SystemFieldPrefix}metadata")
-        input.columns.filterNot(systemColumnNames.contains)
-      }
-      input.withColumn(
-        hashfield,
-        sha2(concat_ws("", nonSystemColumns.map(c => col("`" + c + "`").cast("string")): _*), 256)
-      )
-    } else
-      input
+  private def sourceHashField: String = s"${environment.SystemFieldPrefix}SourceHash"
+
+  // The columns that make up the source hash.
+  private def hashedColumns(input: Dataset[Row]): Seq[String] = {
+    val prefix = environment.SystemFieldPrefix
+    // If prefix is empty, filter out known system column names
+    val systemColumnNames = Set(s"${prefix}source_filename", s"${prefix}metadata")
+    input.columns.filterNot(systemColumnNames.contains).toSeq
+  }
+
+  // Adds the hash of the released versions, unless the source delivers its own.
+  private def addLegacySourceHash(input: Dataset[Row]): Dataset[Row] =
+    if (Utils.hasColumn(input, sourceHashField)) input
+    else input.withColumn(sourceHashField, SourceHash.legacy(hashedColumns(input)))
+
+  // Adds the current hash and, to compare with stored hashes, the helper columns with its legacy
+  // forms. Returns the names of those.
+  private def addCurrentSourceHash(
+      input: Dataset[Row],
+      compareHashes: Boolean
+  ): (Dataset[Row], Seq[String]) =
+    if (Utils.hasColumn(input, sourceHashField)) (input, Nil)
+    else {
+      val columns = hashedColumns(input)
+      val forms =
+        if (compareHashes) SourceHash.legacyForms(input.schema, columns) else Nil
+      val legacy = forms.indices.map(i => helperColumnName(input, s"__dlf_legacy_hash_$i"))
+      // All in one step, so that every hash reads the columns of the source.
+      val added = ListMap(sourceHashField -> SourceHash.current(input.schema, columns)) ++
+        legacy.zip(forms)
+      (input.withColumns(added), legacy)
+    }
+
+  // A name that datalakeNormalize leaves as it is and that no source column has.
+  private def helperColumnName(input: Dataset[Row], wanted: String): String = {
+    // A source column can carry characters that normalizing removes.
+    val taken = input.columns.map(
+      _.replaceAll("[ +-.,;{}()\n\t=]+", "").toLowerCase(Locale.ROOT)
+    )
+    Iterator
+      .iterate(wanted)(_ + "_")
+      .find(name => !taken.contains(name))
+      .get
   }
 
   // Check PK in slice, add if it doesn't exits.
@@ -372,7 +454,7 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
       // Only write watermark for batch (None) — streaming entities
       // do not produce watermark values (no getSource call)
       if (result.isEmpty) {
-        WriteWatermark(getSource.watermark_values)
+        WriteWatermark(_coreSource.getOrElse(getSource).watermark_values)
       }
       result
     }
@@ -397,6 +479,7 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
           source.source_df.unpersist()
         }
         _cachedSource = None
+        _coreSource = None
         DatalakeLogManager.flush()
       }
     }

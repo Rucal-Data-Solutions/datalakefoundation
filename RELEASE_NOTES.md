@@ -1,5 +1,42 @@
 # Datalake Foundation Release Notes
 
+## v1.8.0
+
+This release changes how `SourceHash` is calculated. Existing tables are converted automatically during normal runs. **Read the migration notes before you upgrade: you cannot go back to an earlier version once tables are converted.**
+
+### New source hash
+
+The old hash joined all values as text and skipped empty ones, so that different rows could get the same hash and a change went unnoticed. For example, a value that moved from one column to the next was not seen. The new hash keeps track of which column each value belongs to.
+
+- The value is now `x1:` followed by 16 hexadecimal characters.
+- For source columns it no longer depends on ANSI mode or the session time zone.
+- A new column that is still empty, or another column order, does not change it.
+- A wider integer type, or a wider decimal with the same scale, does not change it.
+- A `SourceHash` delivered by the source is left as it is.
+
+See [Change Detection](docs/processing/PROCESSING_STRATEGIES.md#change-detection) for the details.
+
+### Automatic conversion
+
+No setting, script or reload is needed. A row in a slice whose stored hash matches the old format counts as unchanged and receives the new hash. **Historic** adds no new version for it and leaves `ValidFrom`, `ValidTo` and `IsCurrent` as they were. **Full** always writes the new hash.
+
+### Migration notes
+
+| Topic | Action required |
+|---|---|
+| **All jobs that write the same table** | Upgrade them at the same time. There is no way back: an earlier version sees every converted row as changed, and Historic then adds extra versions. |
+| **Changes that were missed earlier** | The conversion does not find them. Reload the table if it has to be repaired. |
+| **Historic write volume** | Each row that comes by is rewritten once. Merge already rewrites matched rows on every run. |
+| **Change Data Feed** | Converted rows show up as changes. Check consumers of the feed. |
+| **Models that use `SourceHash`** | They see other values. |
+| **Changed data types** | A column that goes from a number to text, or from `float` to `double`, now counts as a change for every row. The old hash often missed this. |
+| **Time zone** | The old hash of a timestamp depends on the session time zone. Do not change it together with this upgrade. |
+| **Stream entities** | They keep the old hash until the stream plugin is updated. |
+| **Moving an entity from Merge or Historic to `stream`** | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
+| **Load duration** | Incremental loads of Merge and Historic take somewhat longer, because the old hash is still calculated to recognise existing rows. This lasts until a later version drops the old hash. Full loads, including the first load of a Merge or Historic table, do not calculate it. |
+
+---
+
 ## v1.7.5
 
 This is an interim release. It makes loads safer, but it also changes behavior: some loads that used to overwrite data now fail. Read the migration notes before you upgrade.
@@ -29,6 +66,8 @@ A `full` load that receives an empty slice (no rows, or a slice that is missing)
 ### ANSI mode when moving to Databricks Runtime 17.3
 
 Spark 4, and with it Databricks Runtime 17.3, enables ANSI mode by default. Databricks Runtime 16.4 clusters have it off by default. This is a runtime setting, not a change in this release, but it affects existing Silver tables:
+
+> From 1.8.0 on, a change of ANSI mode no longer changes source hashes of source columns, with the exception described under [Change Detection](docs/processing/PROCESSING_STRATEGIES.md#tables-written-by-earlier-versions). The other points below still apply.
 
 - **Source hashes can change.** Some decimals are written differently as text. Zero in a `decimal(38,18)` column was `0E-18` and becomes `0.000000000000000000`. Rows with such values get a different `SourceHash`, although the data is the same. The first time such a row is in a slice again, **Historic** adds a new version of it and **Merge** updates it.
 - **Primary keys can change.** The same applies to a decimal column with the `businesskey` role. A row with such a value in its key is no longer recognized: **Merge** and **Historic** insert it a second time next to the existing row.

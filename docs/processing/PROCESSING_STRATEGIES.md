@@ -17,7 +17,7 @@ All strategies share a common transformation pipeline before writing:
 
 1. **Inject transformations** - Apply custom expressions from entity config
 2. **Add calculated columns** - Create derived columns with expressions
-3. **Compute source hash** - SHA-256 of all columns for change detection
+3. **Compute source hash** - A hash over all source columns, see [Change Detection](#change-detection)
 4. **Add temporal columns** - ValidFrom, ValidTo, IsCurrent (Historic only)
 5. **Add filename column** - Track source slice file
 6. **Generate primary key** - Hash of business key columns
@@ -29,6 +29,38 @@ All strategies share a common transformation pipeline before writing:
 12. **Cache DataFrame** - Cache the result for reuse during processing
 
 > **Note:** For streaming processing, step 12 (Cache DataFrame) is automatically skipped because micro-batch DataFrames are short-lived.
+
+## Change Detection
+
+Merge and Historic decide with the column `{prefix}SourceHash` whether a row changed. Full writes it.
+
+### Format
+
+The value is `x1:` followed by 16 hexadecimal characters, for example `x1:6cd60be5bfcb3984`. It covers the same columns as before: all columns of the slice after transformations and calculated columns, before data types and column names are applied.
+
+| Situation | Counts as a change |
+|-----------|--------------------|
+| A value moves from one column to another, or an empty text replaces a missing value | Yes |
+| A new column that is empty (null) in a row | No |
+| Other column order, or other letter case in a column name | No |
+| A column is renamed in the source | Yes, for rows with a value in it |
+| An integer column becomes a wider integer, or a decimal becomes wider with the same scale | No |
+| A number becomes text, a `float` becomes a `double`, or the scale of a decimal changes | Yes |
+| Letter case changes in text with a case-insensitive collation | Yes |
+
+For source columns the hash does not depend on ANSI mode or the time zone of the session. A calculated column or transformation can itself give another result under another setting, and that is a change.
+
+A `SourceHash` column delivered by the source is stored as it is. It is compared as text and never converted.
+
+### Tables written by earlier versions
+
+Earlier versions stored a 64 character hash. Such tables are converted during normal runs, without a setting, script or reload. When a row comes by in a slice and matches its stored hash in the old format, it counts as unchanged and receives the new hash. A stored hash that matches neither format means the row changed.
+
+- Rows are converted when a slice contains them. Rows that never come by keep the old hash, and closed Historic versions always do.
+- A change that the old hash could not see is not seen during the conversion either. Reload the table to repair such rows.
+- The old hash is recognised whether it was written with ANSI mode on or off, with one exception. It concerns decimals with more than 6 decimal places inside a list, struct or map that are zero or closer to zero than 0.000001. If such a value was written with ANSI mode off and is loaded with ANSI mode on, the row counts as changed once: Historic adds one extra version for it, Merge updates it.
+- The old hash of a timestamp depends on the session time zone. Do not change that setting while tables are being converted.
+- There is no way back: see the [release notes](../../RELEASE_NOTES.md#v180).
 
 ## Full Strategy
 
@@ -164,8 +196,9 @@ Incremental processing using Delta Lake MERGE operations. Handles inserts, updat
 | Condition | Action |
 |-----------|--------|
 | Source `deleted = true` | Update target's `deleted` flag and `lastSeen` |
-| Source hash ≠ Target hash | Update all columns |
-| Source hash = Target hash | Update only `lastSeen` |
+| Row changed | Update all columns |
+| Row unchanged | Update only `lastSeen` |
+| Row unchanged, stored hash still in the old format | Update `lastSeen` and the source hash |
 | No match in target | Insert new record |
 
 ### When to Use
@@ -229,9 +262,10 @@ The Historic strategy adds temporal tracking columns:
 2. **Subsequent runs**:
    - An empty slice changes nothing in the destination. `allow_empty_full_load` has no effect on Historic
    - Matches on primary key WHERE `IsCurrent = true`
-   - When source hash differs from target:
+   - When the row changed:
      - Close current version: Set `ValidTo` and `IsCurrent = false`
      - Insert new version with updated values
+   - When the row is unchanged but its stored hash is still in the old format, only the source hash is replaced. `ValidFrom`, `ValidTo`, `IsCurrent` and `lastSeen` stay as they are
    - New records (no PK match) are inserted directly
 
 ### Version Lifecycle
@@ -265,8 +299,8 @@ After processing, the strategy logs detailed metrics:
 |--------|-------------|
 | **recordsInSlice** | Total records in the source slice |
 | **inserted** | New records with no matching primary key in the target |
-| **updated** | Records where the source hash differs from the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. The `updated` count directly equals the number of new historical versions created in this processing run. |
-| **unchanged** | Records that matched a current target record with the same hash. No new version is created. |
+| **updated** | Records that changed compared to the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. The `updated` count directly equals the number of new historical versions created in this processing run. |
+| **unchanged** | Records that matched a current target record without a change, including records whose stored hash was converted to the new format. No new version is created. |
 | **deleted** | Records automatically soft-deleted because they were missing from the source (via [delete inference](DELETE_INFERENCE.md)). This is a target-side metric and is not included in the source-side identity. |
 
 Source-side identity: **`inserted + updated + unchanged = recordsInSlice`**
@@ -417,6 +451,8 @@ All strategies detect schema differences between source and target:
 - Type mismatches are logged as warnings
 
 Processing continues with the current source schema.
+
+For Merge and Historic, new source columns are added to the table only when Delta schema evolution (`spark.databricks.delta.schema.autoMerge.enabled`) is on. A column that the table has and the slice lacks makes the run fail when it is off.
 
 ## See Also
 
