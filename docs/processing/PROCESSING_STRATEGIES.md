@@ -23,7 +23,7 @@ All strategies share a common transformation pipeline before writing:
 6. **Cast columns** - Convert to target data types
 7. **Rename columns** - Apply column name mappings
 8. **Add deleted flag** - Soft-delete tracking column
-9. **Add lastSeen timestamp** - Track when record was last processed
+9. **Add lastSeen timestamp** - Stored when a row is written
 10. **Normalize column names** - Standardize naming format
 11. **Compute source hash** - A hash over the content of each row, in the data types of the Silver table, see [Change Detection](#change-detection)
 12. **Cache DataFrame** - Cache the result for reuse during processing
@@ -215,10 +215,20 @@ Incremental processing using Delta Lake MERGE operations. Handles inserts, updat
 
 | Condition | Action |
 |-----------|--------|
-| Source `deleted = true` | Update target's `deleted` flag and `lastSeen` |
-| Source hash ≠ Target hash | Update all columns |
-| Source hash = Target hash | Update only `lastSeen` |
-| No match in target | Insert new record |
+| Source `deleted = true`, target not deleted | Update only the target's `deleted` flag and `lastSeen` |
+| Source `deleted = true`, target already deleted | The row stays as it is |
+| Source not deleted, source hash ≠ target hash | Update all columns |
+| Source not deleted, target deleted | Update all columns, which restores the row |
+| Source not deleted, source hash = target hash, target not deleted | The row stays as it is |
+| No match in target, source not deleted | Insert new record |
+
+In these rules an empty (null) `deleted` flag in the target counts as not deleted. [Delete inference](DELETE_INFERENCE.md) only marks rows where the flag is false, so it skips rows with an empty flag.
+
+`{prefix}lastSeen` is the time a row was last written, not the time it was last delivered. A record that only says which row to delete needs no other content than the key (and the partition columns, if the entity has them): the other columns of the row are kept.
+
+Unchanged rows do not appear in Change Data Feed. Without deletion vectors, Delta may still rewrite files that hold matched rows, unchanged ones included, so the gain in load time varies.
+
+> **Note:** A deleted row is restored whenever a slice delivers it as not deleted. Loading an old slice again can bring back a row that was rightly deleted later.
 
 ### When to Use
 
@@ -237,13 +247,13 @@ After processing, the strategy logs detailed metrics:
 |--------|-------------|
 | **recordsInSlice** | Total records in the source slice |
 | **inserted** | New records added (no matching primary key in target) |
-| **updated** | All matched records, including both data changes and lastSeen-only touches |
+| **updated** | Source records that are not deleted and changed an existing row, including restored rows |
+| **unchanged** | Source records that are not deleted and matched a row that needed no change |
 | **deleted** | Source records that arrived with the deleted flag set to true. This is a source-side metric and does not include records removed via [delete inference](DELETE_INFERENCE.md) |
 
-The metric identity holds: **`inserted + updated + deleted = recordsInSlice`**
+The metric identity holds: **`inserted + updated + unchanged + deleted = recordsInSlice`**
 
-> **Note: Breaking change from previous versions.**
-> Earlier versions reported separate `updated` (source hash changed) and `touched` (source hash unchanged, only lastSeen updated) metrics. These have been combined into a single `updated` metric. The `touched` metric is always reported as 0 and should not be relied upon. If you have monitoring dashboards or alerting that depends on the old `updated` vs `touched` distinction, you must update them to use the combined `updated` metric. Users who need to distinguish real data changes from touch-only updates should compare source hashes independently.
+`deleted` counts every source record with the flag set, also when the row was deleted already or does not exist. The `touched` metric is always 0.
 
 ### Delete Inference
 
@@ -323,7 +333,7 @@ After processing, the strategy logs detailed metrics:
 
 Source-side identity: **`inserted + updated + unchanged = recordsInSlice`**
 
-> **Note:** The `deleted` metric has different semantics between Merge and Historic strategies. In Merge, `deleted` counts source records arriving with the deleted flag (source-side). In Historic, `deleted` counts target records removed via delete inference (target-side). These values are not directly comparable. Unlike Merge metrics, Historic metrics also include an `unchanged` count for records that matched but did not require a new version.
+> **Note:** The `deleted` metric has different semantics between Merge and Historic strategies. In Merge, `deleted` counts source records arriving with the deleted flag (source-side). In Historic, `deleted` counts target records removed via delete inference (target-side). These values are not directly comparable.
 
 ### Querying Historic Data
 

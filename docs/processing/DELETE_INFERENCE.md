@@ -140,6 +140,10 @@ Current:  2024-12-31  (11 month gap)
 
 If the source system only provides recent changes, records modified in the middle of this gap may be incorrectly marked as deleted. Design your watermark expressions to minimize gaps.
 
+## Rows That Come Back
+
+With Merge, a deleted row that a later slice delivers as not deleted is restored, also when its content did not change. This applies to rows deleted by delete inference and to rows deleted by the source. Loading an old slice again can therefore bring back a row that was rightly deleted later.
+
 ## Strategy-Specific Behavior
 
 ### Merge Strategy

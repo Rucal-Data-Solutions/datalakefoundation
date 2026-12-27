@@ -235,13 +235,15 @@ class MergeProcessingSpec extends AnyFunSuite with SparkSessionTest {
     val initialProc = new Processing(testEntity, initialSlice)
     initialProc.Process(Full)
 
-    // Get initial timestamp for comparison
+    val silverPath = ioLocations.silver.asInstanceOf[PathLocation].path
+    val initialRows = spark.read.format("delta").load(silverPath).collect()
+    def initialRow(id: Int) = initialRows.find(_.getAs[Int]("ID") == id).get
     Thread.sleep(1000) // Ensure time difference
 
     // Step 2: Merge with updates and inserts
     val mergeData = Seq(
       (1, 150L, "John Updated", "UpdatedData", testId), // Update: new SeqNr triggers SourceHash change
-      (2, 200L, "Jane", "InitialData", testId),          // No change: should update lastSeen only
+      (2, 200L, "Jane", "InitialData", testId),          // No change: the row is not written
       (3, 300L, "Bob", "NewData", testId)                // Insert: new record
     ).toDF("ID", "SeqNr", "name", "data", "test_id")
 
@@ -267,7 +269,7 @@ class MergeProcessingSpec extends AnyFunSuite with SparkSessionTest {
     assert(record1.getAs[String]("data") === "UpdatedData", "Record 1 data should be updated")
     assert(record1.getAs[Long]("SeqNr") === 150L, "Record 1 SeqNr should be updated")
 
-    // Verify ID=2 has updated lastSeen but same data (SourceHash unchanged)
+    // Verify ID=2 has the same data (SourceHash unchanged)
     val record2 = resultData.find(_.getAs[Int]("ID") == 2).get
     assert(record2.getAs[String]("name") === "Jane", "Record 2 name should be unchanged")
     assert(record2.getAs[String]("data") === "InitialData", "Record 2 data should be unchanged")
@@ -279,14 +281,13 @@ class MergeProcessingSpec extends AnyFunSuite with SparkSessionTest {
     assert(record3.getAs[String]("data") === "NewData", "Record 3 data should be correct")
     assert(record3.getAs[Long]("SeqNr") === 300L, "Record 3 SeqNr should be correct")
 
-    // Verify lastSeen timestamps (record2 should have newer lastSeen than record1's initial load)
-    val record1LastSeen = record1.getAs[java.sql.Timestamp](s"${randomPrefix}lastSeen")
-    val record2LastSeen = record2.getAs[java.sql.Timestamp](s"${randomPrefix}lastSeen")
-    val record3LastSeen = record3.getAs[java.sql.Timestamp](s"${randomPrefix}lastSeen")
-    
-    assert(record1LastSeen != null, "Record 1 should have lastSeen timestamp")
-    assert(record2LastSeen != null, "Record 2 should have lastSeen timestamp")
-    assert(record3LastSeen != null, "Record 3 should have lastSeen timestamp")
+    // lastSeen is the time a row was last written
+    def lastSeen(row: org.apache.spark.sql.Row) =
+      row.getAs[java.sql.Timestamp](s"${randomPrefix}lastSeen")
+
+    assert(record2 === initialRow(2), "An unchanged row is not written")
+    assert(lastSeen(record1).after(lastSeen(initialRow(1))), "An updated row gets a new lastSeen")
+    assert(lastSeen(record3) === lastSeen(record1), "A new row gets the lastSeen of this run")
   }
 
   test("Merge processing should handle partition filters correctly") {
