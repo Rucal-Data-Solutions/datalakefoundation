@@ -1,19 +1,13 @@
 package datalake.processing
 
 import io.delta.tables.DeltaTable
-import org.apache.logging.log4j.LogManager
-import org.apache.logging.log4j.core.{ LogEvent, Logger => CoreLogger }
-import org.apache.logging.log4j.core.appender.AbstractAppender
-import org.apache.logging.log4j.core.config.Property
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.functions._
-import org.json4s.{ JInt, JObject }
-import org.json4s.jackson.JsonMethods._
 import org.scalatest.funsuite.AnyFunSuite
 import datalake.metadata._
 
 /** Merge writes only the rows that change. `lastSeen` is the time a row was last written. */
-class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
+class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest with SummaryCapture {
 
   private var nextId = 9500
 
@@ -96,47 +90,6 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
 
   private def hash(row: Row): String = row.getAs[String](p("SourceHash"))
 
-  // The metrics that Merge reports for the runs in the body.
-  private def summaries(body: => Unit): Seq[Map[String, Long]] = {
-    val found = new java.util.concurrent.ConcurrentLinkedQueue[String]()
-    val appender =
-      new AbstractAppender("MergeSummaries", null, null, true, Property.EMPTY_ARRAY) {
-        override def append(event: LogEvent): Unit = {
-          if (event.getContextData.getValue[String]("data_type") == "ProcessingSummary")
-            found.add(event.getContextData.getValue[String]("data"))
-          ()
-        }
-      }
-    val logger = LogManager.getLogger(Merge.getClass).asInstanceOf[CoreLogger]
-    appender.start()
-    logger.addAppender(appender)
-    try body
-    finally {
-      logger.removeAppender(appender)
-      appender.stop()
-    }
-    found.toArray(Array.empty[String]).toSeq.map { json =>
-      val JObject(fields) = parse(json): @unchecked
-      fields.collect { case (key, JInt(value)) if key != "duration_ms" => key -> value.toLong }.toMap
-    }
-  }
-
-  private def metrics(
-      records: Long,
-      inserted: Long = 0,
-      updated: Long = 0,
-      deleted: Long = 0,
-      unchanged: Long = 0
-  ): Map[String, Long] =
-    Map(
-      "records_in_slice" -> records,
-      "inserted"         -> inserted,
-      "updated"          -> updated,
-      "deleted"          -> deleted,
-      "unchanged"        -> unchanged,
-      "touched"          -> 0L
-    )
-
   private val three = Seq(Rec(1, "a"), Rec(2, "b"), Rec(3, "c"))
 
   test("unchanged rows are not written, changed and new rows get the new lastSeen") {
@@ -164,7 +117,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
       DeltaTable.forPath(spark, path(e)).history(1).head().getAs[Long]("version")
     val before = rows(e)
 
-    summaries(load(e, three)) shouldBe Seq(metrics(records = 3, unchanged = 3))
+    summaries(Merge)(load(e, three)) shouldBe Seq(metrics(records = 3, unchanged = 3))
 
     rows(e) shouldBe before
     spark.read
@@ -211,7 +164,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
 
     load(e, Seq(keyOnlyDelete(2)))
     rows(e)(2) shouldBe gone
-    summaries(load(e, Seq(keyOnlyDelete(2)))) shouldBe Seq(metrics(records = 1, deleted = 1))
+    summaries(Merge)(load(e, Seq(keyOnlyDelete(2)))) shouldBe Seq(metrics(records = 1, deleted = 1))
     rows(e)(2) shouldBe gone
   }
 
@@ -238,7 +191,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
       .update(col("ID") <= 2, Map(p("deleted") -> lit(null).cast("boolean")))
     val before = rows(e)
 
-    summaries(load(e, Seq(Rec(1, "a"), keyOnlyDelete(2)))) shouldBe
+    summaries(Merge)(load(e, Seq(Rec(1, "a"), keyOnlyDelete(2)))) shouldBe
       Seq(metrics(records = 2, unchanged = 1, deleted = 1))
 
     rows(e)(1) shouldBe before(1)
@@ -265,7 +218,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
     val previous = spark.conf.getOption(autoMerge)
     spark.conf.set(autoMerge, "true")
     try
-      summaries(load(e, Seq(Rec(1, "a"), Rec(2, "B"), keyOnlyDelete(3)))) shouldBe
+      summaries(Merge)(load(e, Seq(Rec(1, "a"), Rec(2, "B"), keyOnlyDelete(3)))) shouldBe
         Seq(metrics(records = 3, updated = 1, deleted = 1, unchanged = 1))
     finally
       previous.fold(spark.conf.unset(autoMerge))(spark.conf.set(autoMerge, _))
@@ -281,7 +234,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
     load(e, three)
     val before = rows(e)
 
-    summaries(load(e, Seq(Rec(1, "a", noFlag = true), Rec(2, "B", noFlag = true)))) shouldBe
+    summaries(Merge)(load(e, Seq(Rec(1, "a", noFlag = true), Rec(2, "B", noFlag = true)))) shouldBe
       Seq(metrics(records = 2, updated = 1, unchanged = 1))
 
     rows(e)(1) shouldBe before(1)
@@ -293,7 +246,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
     val e = entity(inferDeletes = true)
     load(e, three)
 
-    summaries(load(e, Seq(Rec(1, "a"), Rec(2, "B", seq = 200L)))) shouldBe
+    summaries(Merge)(load(e, Seq(Rec(1, "a"), Rec(2, "B", seq = 200L)))) shouldBe
       Seq(metrics(records = 2, updated = 1, unchanged = 1))
 
     deleted(rows(e)(3)) shouldBe true
@@ -307,12 +260,12 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
       .update(col("ID") === 2, Map(p("SourceHash") -> lit("0" * 64)))
     val before = rows(e)
 
-    summaries(load(e, three)) shouldBe Seq(metrics(records = 3, updated = 1, unchanged = 2))
+    summaries(Merge)(load(e, three)) shouldBe Seq(metrics(records = 3, updated = 1, unchanged = 2))
     val updated = rows(e)
     hash(updated(2)) shouldBe hash(updated(2)).take(19)
     lastSeen(updated(2)).after(lastSeen(before(2))) shouldBe true
 
-    summaries(load(e, three)) shouldBe Seq(metrics(records = 3, unchanged = 3))
+    summaries(Merge)(load(e, three)) shouldBe Seq(metrics(records = 3, unchanged = 3))
     rows(e) shouldBe updated
   }
 
@@ -323,7 +276,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
       load(e, Seq(keyOnlyDelete(3), keyOnlyDelete(5)))
       val before = rows(e)
 
-      val reported = summaries(
+      val reported = summaries(Merge)(
         load(
           e,
           Seq(
@@ -354,7 +307,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
       val before = rows(e)
 
       val reported =
-        summaries(load(e, Seq(Rec(1, "a"), Rec(2, "B", seq = 200L), keyOnlyDelete(4))))
+        summaries(Merge)(load(e, Seq(Rec(1, "a"), Rec(2, "B", seq = 200L), keyOnlyDelete(4))))
 
       reported shouldBe Seq(metrics(records = 3, updated = 1, deleted = 1, unchanged = 1))
       rows(e)(1) shouldBe before(1)
@@ -369,10 +322,10 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
     val e    = entity()
     val time = Map("processing.time" -> "2025-05-05T12:00:00")
     load(e, three)
-    summaries(load(e, Seq(keyOnlyDelete(1)), time)) shouldBe
+    summaries(Merge)(load(e, Seq(keyOnlyDelete(1)), time)) shouldBe
       Seq(metrics(records = 1, deleted = 1))
 
-    summaries(load(e, Seq(keyOnlyDelete(1), Rec(2, "B"), Rec(3, "c")), time)) shouldBe
+    summaries(Merge)(load(e, Seq(keyOnlyDelete(1), Rec(2, "B"), Rec(3, "c")), time)) shouldBe
       Seq(metrics(records = 3, updated = 1, deleted = 1, unchanged = 1))
   }
 
@@ -382,7 +335,7 @@ class MergeUnchangedRowsSpec extends AnyFunSuite with SparkSessionTest {
     load(e, three)
     load(e, Seq(keyOnlyDelete(1)), time)
 
-    summaries(load(e, Seq(Rec(1, "a"), keyOnlyDelete(2)), time)) shouldBe
+    summaries(Merge)(load(e, Seq(Rec(1, "a"), keyOnlyDelete(2)), time)) shouldBe
       Seq(metrics(records = 2, updated = 1, deleted = 1))
 
     deleted(rows(e)(1)) shouldBe false

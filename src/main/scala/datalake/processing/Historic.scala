@@ -79,7 +79,8 @@ final object Historic extends ProcessStrategy {
 
     // Closes changed versions and inserts new keys. Built from scratch for every attempt. Execute
     // it before computing new version rows, so the target reflects closed records.
-    def merge(): (DeltaTable, DataFrame) = {
+    // Also returns whether this attempt infers deletes.
+    def merge(): (DeltaTable, DataFrame, Boolean) = {
       val deltaTable = processing.destination match {
         case PathLocation(path) => DeltaTable.forPath(path)
         case TableLocation(table) => DeltaTable.forName(table)
@@ -147,10 +148,10 @@ final object Historic extends ProcessStrategy {
         case None => mergeBuilder
       }
 
-      (deltaTable, mergeWithDeletes.execute())
+      (deltaTable, mergeWithDeletes.execute(), deleteCondition.isDefined)
     }
 
-    val (deltaTable, mergeMetrics) =
+    val (deltaTable, mergeMetrics, infersDeletes) =
       if (delivered) merge()
       else HashMigration.convertingOnStop(processing)(() => merge())
 
@@ -161,57 +162,81 @@ final object Historic extends ProcessStrategy {
         expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = false AND target.${env.SystemFieldPrefix}ValidTo = cast('${processing.processingTime}' as timestamp)")
       )
       .select("source.*")
+      // Also without a count: a join that runs inside the write makes the append read the table,
+      // so that it is no blind append and can conflict with other writers.
       .cache()
 
-    val newVersionCount = updatedRecords.count()
+    // Inferred deletes are updates to Delta too, only then the new versions need their own count.
+    val newVersionCount =
+      try {
+        val count = if (infersDeletes) Some(updatedRecords.count()) else None
 
-    val updatewriter = updatedRecords.write
-      .format("delta")
-      .mode("append")
+        val updatewriter = updatedRecords.write
+          .format("delta")
+          .mode("append")
 
-    processing.destination match {
-      case PathLocation(path) =>
-        updatewriter.save(path)
-      case TableLocation(table) =>
-        updatewriter.saveAsTable(table)
+        processing.destination match {
+          case PathLocation(path) =>
+            updatewriter.save(path)
+          case TableLocation(table) =>
+            updatewriter.saveAsTable(table)
+        }
+        count
+      } finally {
+        updatedRecords.unpersist()
+      }
+
+    // Read after the append: nothing may fail between closing versions and adding the new ones.
+    val metricsRow = mergeMetrics.first()
+    val closed = metricsRow.getAs[Long]("num_updated_rows")
+
+    newVersionCount.filter(_ > closed).foreach { appended =>
+      logger.warn(
+        s"Appended $appended new versions while only $closed versions were closed. " +
+          s"${processing.destination} now probably holds more than one current row for some " +
+          "keys, which happens when a processing time is used again. Check the table."
+      )
     }
 
-    updatedRecords.unpersist()
-
-    // Derive all metrics from source-side data to ensure the identity:
-    //   inserted + updated + unchanged = recordCount
-    //
-    // updated = newVersionCount (source records that matched a current target record with
-    //           a different hash, causing the old version to be closed and a new one inserted)
-    // unchanged = source records that matched a current target record with the same hash
-    //             (after the merge, these still have IsCurrent=true in the target)
-    // inserted = genuinely new source records (no matching PK in target)
-    // deleted = target-side metric from whenNotMatchedBySource (reported separately)
-    val updated = newVersionCount
-    val unchanged = source.as("src")
-      .join(
-        deltaTable.toDF
-          .filter(col(s"${env.SystemFieldPrefix}IsCurrent") === true)
-          .as("tgt"),
-        col(s"src.${processing.primaryKeyColumnName}") === col(s"tgt.${processing.primaryKeyColumnName}")
-      )
-      .count()
-    val inserted = recordCount - updated - unchanged
-
-    val metricsRow = mergeMetrics.first()
-    val deleted = metricsRow.getAs[Long]("num_deleted_rows")
-
-    val summary = ProcessingSummary(
-      recordsInSlice = recordCount,
-      inserted = inserted,
-      updated = updated,
-      deleted = deleted,
-      unchanged = unchanged,
+    val summary = summarize(
+      recordCount,
+      metricsRow.getAs[Long]("num_inserted_rows"),
+      closed,
+      newVersionCount
+    ).copy(
       durationMs = System.currentTimeMillis() - processing.startTimeMs,
-      entityId = Some(processing.entity_id.toString),
-      sliceFile = None
+      entityId = Some(processing.entity_id.toString)
     )
     DatalakeLogManager.logSummary(logger, summary)
     None
+  }
+
+  /** The counts of a load, from the merge metrics and, when deletes are inferred, the number of new
+    * versions. They never go below zero and `inserted + updated + unchanged` is `records`.
+    *
+    * The bounds act when a processing time is used again (the new versions then include ones an
+    * earlier run closed), when the destination already holds duplicate current rows (one row of
+    * the slice closes several), and when stage retries inflate the metrics of Delta.
+    *
+    * @param closed      rows the merge updated: closed versions and inferred deletes
+    * @param newVersions appended versions, only counted when deletes are inferred
+    */
+  private[processing] def summarize(
+      records: Long,
+      inserted: Long,
+      closed: Long,
+      newVersions: Option[Long]
+  ): ProcessingSummary = {
+    val added = math.max(0L, math.min(inserted, records))
+    val updated =
+      math.max(0L, math.min(newVersions.getOrElse(closed), math.min(closed, records - added)))
+
+    ProcessingSummary(
+      recordsInSlice = records,
+      inserted = added,
+      updated = updated,
+      deleted = if (newVersions.isDefined) math.max(0L, closed - updated) else 0L,
+      unchanged = records - added - updated
+    )
   }
 }

@@ -4,7 +4,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import datalake.metadata._
 import org.apache.spark.sql.functions._
 
-class HistoricProcessingSpec extends AnyFunSuite with SparkSessionTest {
+class HistoricProcessingSpec extends AnyFunSuite with SparkSessionTest with SummaryCapture {
 
   private def createHistoricTestEntity(
       entityId: Int,
@@ -285,10 +285,10 @@ class HistoricProcessingSpec extends AnyFunSuite with SparkSessionTest {
     mergeData.write.mode("overwrite").parquet(s"${paths.bronzepath}/$mergeSlice")
 
     val mergeProc = new Processing(testEntity, mergeSlice)
-    mergeProc.Process(Historic)
+    val reported = summaries(Historic)(mergeProc.Process(Historic))
+    assert(reported === Seq(metrics(records = 6, inserted = 1, updated = 2, unchanged = 3)))
 
     val result = readResult(output, testId)
-    val recordCount = 6L // Source records
 
     // Count actual outcomes
     val currentRecords = result.filter(col(s"${randomPrefix}IsCurrent") === true)
@@ -305,16 +305,6 @@ class HistoricProcessingSpec extends AnyFunSuite with SparkSessionTest {
 
     // Verify Frank is new (1 version)
     assert(result.filter($"ID" === 6).count() === 1, "Frank should have 1 version (new insert)")
-
-    // Verify the metric identity from source perspective:
-    // inserted=1 (Frank), updated=2 (Alice, Bob), unchanged=3 (Charlie, Dave, Eve)
-    // 1 + 2 + 3 = 6 = recordCount
-    val totalVersions = result.count()
-    val updatedCount = 2L // Alice and Bob
-    val insertedCount = 1L // Frank
-    val unchangedCount = 3L // Charlie, Dave, Eve
-    assert(insertedCount + updatedCount + unchangedCount === recordCount,
-      s"inserted($insertedCount) + updated($updatedCount) + unchanged($unchangedCount) should equal recordCount($recordCount)")
   }
 
   test("Historic processing with an empty slice on first run creates an empty table") {
