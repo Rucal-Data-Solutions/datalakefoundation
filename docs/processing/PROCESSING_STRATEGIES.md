@@ -17,18 +17,70 @@ All strategies share a common transformation pipeline before writing:
 
 1. **Inject transformations** - Apply custom expressions from entity config
 2. **Add calculated columns** - Create derived columns with expressions
-3. **Compute source hash** - SHA-256 of all columns for change detection
-4. **Add temporal columns** - ValidFrom, ValidTo, IsCurrent (Historic only)
-5. **Add filename column** - Track source slice file
-6. **Generate primary key** - Hash of business key columns
-7. **Cast columns** - Convert to target data types
-8. **Rename columns** - Apply column name mappings
-9. **Add deleted flag** - Soft-delete tracking column
-10. **Add lastSeen timestamp** - Track when record was last processed
-11. **Normalize column names** - Standardize naming format
+3. **Add temporal columns** - ValidFrom, ValidTo, IsCurrent (Historic only)
+4. **Add filename column** - Track source slice file
+5. **Generate primary key** - Hash of business key columns
+6. **Cast columns** - Convert to target data types
+7. **Rename columns** - Apply column name mappings
+8. **Add deleted flag** - Soft-delete tracking column
+9. **Add lastSeen timestamp** - Track when record was last processed
+10. **Normalize column names** - Standardize naming format
+11. **Compute source hash** - A hash over the content of each row, in the data types of the Silver table, see [Change Detection](#change-detection)
 12. **Cache DataFrame** - Cache the result for reuse during processing
 
 > **Note:** For streaming processing, step 12 (Cache DataFrame) is automatically skipped because micro-batch DataFrames are short-lived.
+
+## Change Detection
+
+Merge and Historic decide with the column `{prefix}SourceHash` whether a row changed. Full writes it.
+
+### Format
+
+The value is `x1:` followed by 16 hexadecimal characters, for example `x1:6cd60be5bfcb3984`. It describes the values as the Silver table stores them: after transformations, calculated columns, data types and column names are applied.
+
+It does not cover the primary key, `SourceHash`, `lastSeen`, `source_filename`, `metadata` and, for Historic, `ValidFrom`, `ValidTo` and `IsCurrent` (all with the system field prefix). `deleted` only counts when it is true. All other columns count, also when you configure no system field prefix.
+
+| Situation | Counts as a change |
+|-----------|--------------------|
+| A value moves from one column to another, or an empty text replaces a missing value | Yes |
+| A new column or nested field that is empty (null) in a row | No |
+| Other column order, or other letter case in a column name | No |
+| Fields of a nested structure in another order | No |
+| `0.0` becomes `-0.0` in a floating point column | No, the two are equal. Inside a nested structure, array or map it is a change |
+| A difference that disappears when the value is converted to the data type of the Silver column, such as `'005'` in an integer column or more decimals than the column keeps | No for Merge. Historic does not convert: a data type that differs from the Silver column makes the load fail, even when nothing changed |
+| A value that the Silver column cannot hold | Yes, and the load fails when it writes the row (Historic already fails on the data type). With `spark.sql.storeAssignmentPolicy` set to `LEGACY`, Merge stores an empty (null) value instead, and the row counts as changed once |
+| Letter case changes in text with a case-insensitive collation | Yes |
+| A new column while Delta schema evolution is off | No for Merge, which does not store it. A Historic load fails, even when nothing changed |
+| A column or nested field that holds a value in Silver is missing from the slice | Yes, once. Historic gives the row one new version without the value |
+
+The hash itself does not depend on ANSI mode or the time zone of the session. Data types, calculated columns and transformations can give another value under another setting, and that is a change.
+
+A `SourceHash` column delivered by the source is stored and compared as it is.
+
+An empty stored hash counts as a change for Merge. The one-time Historic conversion fills it without adding a version. On a table that already carries the [table property](#table-property), it counts as a change and Historic adds one version.
+
+### Tables written by earlier versions
+
+Earlier versions stored a 64 character hash. No setting or script is needed to move to the new one. There is no way back: see the [release notes](../../RELEASE_NOTES.md#v180).
+
+**Merge** does not convert anything up front. A row in a slice that still has an old hash counts as changed and is updated. A row with the same content therefore gets the name of the new slice file in `source_filename` this one time. Rows that are in no slice keep the old hash.
+
+**Historic** converts the table during its first load after the upgrade, before it processes the slice. Every current version gets the new hash, calculated from the values stored in the Silver table. This adds no versions, and `ValidFrom`, `ValidTo`, `IsCurrent` and `lastSeen` stay as they are. Closed versions keep the old hash. The slice is then processed as usual, so a real change gives a new version, also a change that an earlier version missed.
+
+- A load with an empty slice converts nothing.
+- A current row that is marked as deleted is restored when the slice delivers it as not deleted.
+- If an earlier version writes to the table afterwards, the next load that has one of those rows in its slice logs a warning, converts the current versions again and continues.
+- A `SourceHash` delivered by the source is never converted.
+
+**Full** always writes the new hash.
+
+### Table property
+
+Historic records on the Silver table that it holds the new hash, in the table property `datalakefoundation.sourceHash` with the value `x1`. It is set after the conversion and after the first load of a new table. It is not set when the source delivers the hash, by a Full or Merge entity, or after a load of an empty slice.
+
+- Do not change the property. A value that this version does not know makes a Historic load fail before it reads the slice, and nothing is written. Upgrade the library.
+- When the property is lost, for example because the table was recreated, the next load sets it again. Rows that already have the new hash are not rewritten.
+- When the property cannot be set, the load logs a warning and continues. The next load tries again.
 
 ## Full Strategy
 
@@ -265,7 +317,7 @@ After processing, the strategy logs detailed metrics:
 |--------|-------------|
 | **recordsInSlice** | Total records in the source slice |
 | **inserted** | New records with no matching primary key in the target |
-| **updated** | Records where the source hash differs from the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. The `updated` count directly equals the number of new historical versions created in this processing run. |
+| **updated** | Records that changed compared to the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. The `updated` count directly equals the number of new historical versions created in this processing run. |
 | **unchanged** | Records that matched a current target record with the same hash. No new version is created. |
 | **deleted** | Records automatically soft-deleted because they were missing from the source (via [delete inference](DELETE_INFERENCE.md)). This is a target-side metric and is not included in the source-side identity. |
 
@@ -417,6 +469,8 @@ All strategies detect schema differences between source and target:
 - Type mismatches are logged as warnings
 
 Processing continues with the current source schema.
+
+For Merge and Historic, new source columns are added to the table only when Delta schema evolution (`spark.databricks.delta.schema.autoMerge.enabled`) is on. When it is off, Merge leaves a new column out and a Historic load fails. A column that the table has and the slice lacks then makes a Merge or Historic load fail.
 
 ## See Also
 

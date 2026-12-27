@@ -62,15 +62,19 @@ final object Full extends ProcessStrategy {
     }
 
   // saveAsTable silently replaces an existing parquet table or view. Names that cannot be
-  // written to are left to the write, which rejects them.
+  // written to are left to the write, which rejects them. Returns the schema of an existing Delta
+  // destination.
   private[processing] def refuseNonDeltaDestination(
       destination: OutputLocation
-  )(implicit spark: SparkSession): Unit =
+  )(implicit spark: SparkSession): Option[StructType] =
     destination match {
+      case PathLocation(path) if DeltaTable.isDeltaTable(spark, path) =>
+        Some(DeltaTable.forPath(spark, path).toDF.schema)
       case TableLocation(table) if databaseAndTable(table).isDefined =>
-        isFirstRunTable(qualifiedName(table), table)
-        ()
-      case _ => ()
+        val name = qualifiedName(table)
+        if (isFirstRunTable(name, table)) None
+        else Some(DeltaTable.forName(name).toDF.schema)
+      case _ => None
     }
 
   // Catalog metadata only: DESCRIBE DETAIL would start Spark jobs over the Delta log.
@@ -104,13 +108,29 @@ final object Full extends ProcessStrategy {
   def Process(
       processing: Processing
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
+    fullLoad(processing)
+    None
+  }
+
+  /** Returns whether the source delivers its own `SourceHash`, and the number of rows written. */
+  private[processing] def fullLoad(
+      processing: Processing
+  )(implicit spark: SparkSession): (Boolean, Long) = {
     implicit val env: Environment = processing.environment
 
     // First, so that a refused load reads, writes and creates nothing.
-    refuseNonDeltaDestination(processing.destination)
+    val silver = refuseNonDeltaDestination(processing.destination)
 
-    val datalake_source = processing.getSource
-    val source: DataFrame = datalake_source.source_df
+    processing.withHashedSource(silver) { (source, delivered) =>
+      (delivered, load(processing, source.source_df))
+    }
+  }
+
+  private def load(processing: Processing, source: DataFrame)(implicit
+      spark: SparkSession
+  ): Long = {
+    implicit val env: Environment = processing.environment
+
     val recordCount = source.count()
 
     val target = processing.destination match {
@@ -218,6 +238,6 @@ final object Full extends ProcessStrategy {
       sliceFile = None
     )
     DatalakeLogManager.logSummary(logger, summary)
-    None
+    recordCount
   }
 }
