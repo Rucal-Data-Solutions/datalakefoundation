@@ -87,6 +87,8 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     }
   }
 
+  private[processing] def processingTimeSupplied: Boolean = options.contains("processing.time")
+
   private implicit val spark: SparkSession =
     SparkSession.builder().getOrCreate()
   import spark.implicits._

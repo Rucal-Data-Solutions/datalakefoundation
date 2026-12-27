@@ -49,7 +49,8 @@ processing.Process(Full)
 - Applies upsert logic based on a computed primary key and a source hash:
   - Marked-as-deleted source rows update the target to deleted.
   - Different hashes update all columns.
-  - Identical rows only update `lastSeen`.
+  - Deleted rows that come back as not deleted are restored.
+  - Identical rows are left as they are.
   - No match → insert.
 
 ### 3.3. Historic (SCD Type 2) processing
@@ -149,7 +150,7 @@ Before writing to Silver, the library applies:
 - **Primary key generation** – builds a hash from the business key columns if not present; rejects duplicates.
 - **Column casting, renaming and normalisation** – schema enforcement.
 - **Deleted flag** – to physically/logically mark deletions during merge.
-- **Last seen** – timestamp updates for re-processed records.
+- **Last seen** – the `lastSeen` timestamp. Merge sets it when it writes a row, not for unchanged rows.
 
 ## 7. Data Factory item generator
 

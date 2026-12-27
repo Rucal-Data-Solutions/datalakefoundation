@@ -479,7 +479,7 @@ class ProcessingTests extends AnyFunSuite with SparkSessionTest {
     val mergeData = Seq(
       // Update existing record (ID=1, new SeqNr will trigger update)
       (1, 110L, "John Updated", "Updated Data", testId),
-      // Keep existing record unchanged (ID=2, same SeqNr should update lastSeen only)
+      // Keep existing record unchanged (ID=2, same SeqNr, the row is not written)
       (2, 200L, "Jane", "Initial Data", testId),
       // Insert new record (ID=4)
       (4, 400L, "Alice", "New Data", testId)
@@ -512,7 +512,7 @@ class ProcessingTests extends AnyFunSuite with SparkSessionTest {
     assert(record1.getAs[String]("data") === "Updated Data", "Record 1 data should be updated")
     assert(record1.getAs[Long]("SeqNr") === 110L, "Record 1 SeqNr should be updated")
 
-    // Verify ID=2 exists and has updated lastSeen (data unchanged)
+    // Verify ID=2 exists (data unchanged)
     val record2 = resultData.find(_.getAs[Int]("ID") == 2).get
     assert(record2.getAs[String]("name") === "Jane", "Record 2 should remain unchanged")
     assert(record2.getAs[String]("data") === "Initial Data", "Record 2 data should remain unchanged")

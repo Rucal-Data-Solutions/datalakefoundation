@@ -2,7 +2,7 @@
 
 ## v1.8.0
 
-This release changes how `SourceHash` is calculated. No setting or script is needed to move existing tables. **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
+This release changes how `SourceHash` is calculated, and Merge no longer writes unchanged rows. No setting or script is needed to move existing tables. **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
 
 ### New source hash
 
@@ -15,6 +15,18 @@ The old hash joined all values as text and skipped empty ones, so that different
 - A `SourceHash` delivered by the source is left as it is.
 
 See [Change Detection](docs/processing/PROCESSING_STRATEGIES.md#change-detection) for the details.
+
+### Merge leaves unchanged rows alone
+
+Merge now only writes rows that change. There is no setting for this.
+
+- An unchanged row is not written. All its columns, `lastSeen` included, stay as they are. `lastSeen` now means the time a row was last written. The column keeps its name.
+- A deleted row that is delivered again as not deleted is restored, also when its content did not change. Before, it stayed deleted.
+- A delete record for a row that is already deleted changes nothing.
+- Unchanged rows no longer appear in Change Data Feed.
+- Without deletion vectors, Delta may still rewrite files that hold matched rows, so the gain in load time varies.
+
+See [Merge Strategy](docs/processing/PROCESSING_STRATEGIES.md#merge-strategy) for the rules.
 
 ### Existing tables
 
@@ -32,7 +44,9 @@ See [Change Detection](docs/processing/PROCESSING_STRATEGIES.md#change-detection
 | **`source_filename` in Merge** | A row with an old hash and unchanged content gets the name of the new slice file one time. |
 | **Changes that were missed earlier** | Rows in a slice for which an earlier version missed a change are updated now, and Historic adds a new version of them. |
 | **Missing columns** | With Delta schema evolution on, a column that is missing from the slice gives a row that holds a value there one new Historic version. With it off the load fails. |
-| **Soft-deleted rows** | A row with an old hash that is marked as deleted is restored when a slice delivers it as not deleted. |
+| **`lastSeen` in Merge** | It no longer moves for unchanged rows. Change models and checks that use it as "last delivered", for example to find rows that the source no longer sends. |
+| **Soft-deleted rows** | Merge restores a deleted row when a slice delivers it as not deleted, also when nothing else changed. Loading an old slice again can bring back a row that was rightly deleted later. |
+| **Merge metrics** | `updated` now counts only rows that really changed, restored rows included, and `unchanged` counts the rows that needed no change. Update dashboards and alerts that expect `updated` to hold every matched row. |
 | **Rows with an empty hash** | Earlier versions never updated them. Merge now updates them. The one-time Historic conversion fills the hash without adding a version. On a table that already carries the property `datalakefoundation.sourceHash`, an empty hash counts as a change and Historic adds one version. |
 | **Fewer changes than before** | Columns that the library fills itself, such as the primary key and `lastSeen`, no longer count, also when the source delivers a column with that name. A source that starts delivering `deleted` only changes the rows where it is true. |
 | **Models that use `SourceHash`** | They see other values. |
