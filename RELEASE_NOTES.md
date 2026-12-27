@@ -1,5 +1,46 @@
 # Datalake Foundation Release Notes
 
+## v1.8.0
+
+This release changes how `SourceHash` is calculated. No setting or script is needed to move existing tables. **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
+
+### New source hash
+
+The old hash joined all values as text and skipped empty ones, so that different rows could get the same hash and a change went unnoticed. For example, a value that moved from one column to the next was not seen. The new hash keeps track of which column each value belongs to.
+
+- The value is now `x1:` followed by 16 hexadecimal characters.
+- It describes the values as the Silver table stores them. A difference that disappears when a value is converted to the data type of the column is no change for Merge. A Historic load still fails on a data type that differs from the Silver column.
+- The hash itself no longer depends on ANSI mode or the session time zone.
+- A new column that is still empty, or another column order, does not change it.
+- A `SourceHash` delivered by the source is left as it is.
+
+See [Change Detection](docs/processing/PROCESSING_STRATEGIES.md#change-detection) for the details.
+
+### Existing tables
+
+- **Historic** converts all current versions once, during the first load after the upgrade, without adding versions. Closed versions keep the old hash. The table then carries the property `datalakefoundation.sourceHash`.
+- **Merge** converts nothing up front. A row in a slice with an old hash is updated as a changed row.
+- **Full** writes the new hash.
+
+### Migration notes
+
+| Topic | Action required |
+|---|---|
+| **All jobs that write the same table** | Upgrade them at the same time. There is no way back: an earlier version sees every converted row as changed. Merge then rewrites those rows and Historic adds extra versions. |
+| **First Historic load after the upgrade** | It rewrites all current rows once. In a test with 20 million rows it took about two and a half minutes instead of about 40 seconds, and the time grows with the size of the table. Plan it, and do not run other loads on the same table meanwhile: they can fail on a conflict. |
+| **Change Data Feed** | The Historic conversion shows every current row once as an update. Check consumers of the feed. |
+| **`source_filename` in Merge** | A row with an old hash and unchanged content gets the name of the new slice file one time. |
+| **Changes that were missed earlier** | Rows in a slice for which an earlier version missed a change are updated now, and Historic adds a new version of them. |
+| **Missing columns** | With Delta schema evolution on, a column that is missing from the slice gives a row that holds a value there one new Historic version. With it off the load fails. |
+| **Soft-deleted rows** | A row with an old hash that is marked as deleted is restored when a slice delivers it as not deleted. |
+| **Rows with an empty hash** | Earlier versions never updated them. Merge now updates them. The one-time Historic conversion fills the hash without adding a version. On a table that already carries the property `datalakefoundation.sourceHash`, an empty hash counts as a change and Historic adds one version. |
+| **Fewer changes than before** | Columns that the library fills itself, such as the primary key and `lastSeen`, no longer count, also when the source delivers a column with that name. A source that starts delivering `deleted` only changes the rows where it is true. |
+| **Models that use `SourceHash`** | They see other values. |
+| **Stream entities** | They keep the old hash until the stream plugin is updated. Do not let a stream entity and a Merge or Historic entity of this version write the same table. |
+| **Moving an entity from Merge or Historic to `stream`** | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
+
+---
+
 ## v1.7.5
 
 This is an interim release. It makes loads safer, but it also changes behavior: some loads that used to overwrite data now fail. Read the migration notes before you upgrade.
@@ -29,6 +70,8 @@ A `full` load that receives an empty slice (no rows, or a slice that is missing)
 ### ANSI mode when moving to Databricks Runtime 17.3
 
 Spark 4, and with it Databricks Runtime 17.3, enables ANSI mode by default. Databricks Runtime 16.4 clusters have it off by default. This is a runtime setting, not a change in this release, but it affects existing Silver tables:
+
+> From 1.8.0 on, a change of ANSI mode no longer changes source hashes. The other points below still apply.
 
 - **Source hashes can change.** Some decimals are written differently as text. Zero in a `decimal(38,18)` column was `0E-18` and becomes `0.000000000000000000`. Rows with such values get a different `SourceHash`, although the data is the same. The first time such a row is in a slice again, **Historic** adds a new version of it and **Merge** updates it.
 - **Primary keys can change.** The same applies to a decimal column with the `businesskey` role. A row with such a value in its key is no longer recognized: **Merge** and **Historic** insert it a second time next to the existing row.

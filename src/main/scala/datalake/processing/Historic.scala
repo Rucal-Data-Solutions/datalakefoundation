@@ -23,25 +23,67 @@ final object Historic extends ProcessStrategy {
 
     if (isFirstRun) {
       logger.info("Diverting to full load (First Run)")
-      Full.Process(processing)
+      val (delivered, records) = Full.fullLoad(processing)
+      // An empty slice stores no hash, and a delivered one is not ours to mark.
+      if (!delivered && records > 0) HashMigration.mark(processing.destination)
       None
     } else {
       logger.debug("Incremental load (Subsequent Runs)")
-      val datalake_source = processing.getSource
-      val source: DataFrame = datalake_source.source_df
-      val recordCount = source.count()
-
-      val partition_filters: Array[String] = datalake_source.partition_columns match {
-        case Some(part) => part.toArray.map(c => s"target.${c._1} IN(${c._2.toString()})")
-        case None => Array.empty[String]
+      val silver = processing.destination match {
+        case PathLocation(path) => DeltaTable.forPath(path).toDF.schema
+        case TableLocation(table) => DeltaTable.forName(table).toDF.schema
       }
-      
+      val marker = HashMigration.marker(processing.destination)
+      processing.withHashedSource(
+        Some(silver),
+        () => HashMigration.checkFormat(processing.destination, marker)
+      )((source, delivered) => load(processing, source, delivered, marker))
+    }
+  }
+
+  private def load(
+      processing: Processing,
+      datalake_source: DatalakeSource,
+      delivered: Boolean,
+      marker: Option[String]
+  )(implicit spark: SparkSession): Option[StreamingQuery] = {
+    implicit val env: Environment = processing.environment
+
+    val source: DataFrame = datalake_source.source_df
+    val recordCount = source.count()
+
+    val partition_filters: Array[String] = datalake_source.partition_columns match {
+      case Some(part) => part.toArray.map(c => s"target.${c._1} IN(${c._2.toString()})")
+      case None => Array.empty[String]
+    }
+    
+    if (marker.isEmpty && !delivered && recordCount > 0) HashMigration.convert(processing)
+
+    val explicit_partFilter = partition_filters.mkString(" AND ")
+    val partitionFilterColumn = if (partition_filters.nonEmpty) Some(expr(explicit_partFilter)) else None
+    val hash = s"${env.SystemFieldPrefix}SourceHash"
+    val stored = col(s"target.`$hash`")
+    val calculated = col(s"source.`$hash`")
+    // Delta evaluates the condition for rows the slice does not match too, and closed versions
+    // keep the hash they were stored with. The merge condition already matches current rows only,
+    // IsCurrent is repeated so that a change there can never let a closed version stop the merge.
+    val closes =
+      if (delivered) !(stored <=> calculated)
+      else
+        HashMigration.changed(
+          stored,
+          calculated,
+          coalesce(col(s"target.`${env.SystemFieldPrefix}IsCurrent`"), lit(false)) &&
+            col(s"source.`${processing.primaryKeyColumnName}`").isNotNull
+        )
+
+    // Closes changed versions and inserts new keys. Built from scratch for every attempt. Execute
+    // it before computing new version rows, so the target reflects closed records.
+    def merge(): (DeltaTable, DataFrame) = {
       val deltaTable = processing.destination match {
         case PathLocation(path) => DeltaTable.forPath(path)
         case TableLocation(table) => DeltaTable.forName(table)
       }
-      val explicit_partFilter = partition_filters.mkString(" AND ")
-      val partitionFilterColumn = if (partition_filters.nonEmpty) Some(expr(explicit_partFilter)) else None
       // Build the watermark window condition to scope delete detection
       val watermarkCondition = watermarkWindowCondition(
         processing,
@@ -64,7 +106,7 @@ final object Historic extends ProcessStrategy {
             withPartition && isCurrentFilter
           }
         } else None
-      
+    
       // Check for schema changes
       val schemaChanges = source.datalakeSchemaCompare(deltaTable.toDF.schema)
       if (schemaChanges.nonEmpty) {
@@ -82,7 +124,7 @@ final object Historic extends ProcessStrategy {
           (if (partition_filters.nonEmpty) 
             s" AND $explicit_partFilter" else "")
         )
-        .whenMatched(s"target.${env.SystemFieldPrefix}SourceHash <> source.${env.SystemFieldPrefix}SourceHash")
+        .whenMatched(closes)
         .updateExpr(
           Map(
             s"${env.SystemFieldPrefix}ValidTo" -> s"cast('${processing.processingTime}' as timestamp)",
@@ -105,68 +147,71 @@ final object Historic extends ProcessStrategy {
         case None => mergeBuilder
       }
 
-      // Execute the merge before computing new version rows so the target reflects closed records
-      val mergeMetrics = mergeWithDeletes.execute()
-
-      // Insert new versions for updated records
-      val updatedRecords = source.as("source")
-        .join(
-          deltaTable.toDF.as("target"),
-          expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = false AND target.${env.SystemFieldPrefix}ValidTo = cast('${processing.processingTime}' as timestamp)")
-        )
-        .select("source.*")
-        .cache()
-
-      val newVersionCount = updatedRecords.count()
-
-      val updatewriter = updatedRecords.write
-        .format("delta")
-        .mode("append")
-
-      processing.destination match {
-        case PathLocation(path) =>
-          updatewriter.save(path)
-        case TableLocation(table) =>
-          updatewriter.saveAsTable(table)
-      }
-
-      updatedRecords.unpersist()
-
-      // Derive all metrics from source-side data to ensure the identity:
-      //   inserted + updated + unchanged = recordCount
-      //
-      // updated = newVersionCount (source records that matched a current target record with
-      //           a different hash, causing the old version to be closed and a new one inserted)
-      // unchanged = source records that matched a current target record with the same hash
-      //             (after the merge, these still have IsCurrent=true in the target)
-      // inserted = genuinely new source records (no matching PK in target)
-      // deleted = target-side metric from whenNotMatchedBySource (reported separately)
-      val updated = newVersionCount
-      val unchanged = source.as("src")
-        .join(
-          deltaTable.toDF
-            .filter(col(s"${env.SystemFieldPrefix}IsCurrent") === true)
-            .as("tgt"),
-          col(s"src.${processing.primaryKeyColumnName}") === col(s"tgt.${processing.primaryKeyColumnName}")
-        )
-        .count()
-      val inserted = recordCount - updated - unchanged
-
-      val metricsRow = mergeMetrics.first()
-      val deleted = metricsRow.getAs[Long]("num_deleted_rows")
-
-      val summary = ProcessingSummary(
-        recordsInSlice = recordCount,
-        inserted = inserted,
-        updated = updated,
-        deleted = deleted,
-        unchanged = unchanged,
-        durationMs = System.currentTimeMillis() - processing.startTimeMs,
-        entityId = Some(processing.entity_id.toString),
-        sliceFile = None
-      )
-      DatalakeLogManager.logSummary(logger, summary)
-      None
+      (deltaTable, mergeWithDeletes.execute())
     }
+
+    val (deltaTable, mergeMetrics) =
+      if (delivered) merge()
+      else HashMigration.convertingOnStop(processing)(() => merge())
+
+    // Insert new versions for updated records
+    val updatedRecords = source.as("source")
+      .join(
+        deltaTable.toDF.as("target"),
+        expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = false AND target.${env.SystemFieldPrefix}ValidTo = cast('${processing.processingTime}' as timestamp)")
+      )
+      .select("source.*")
+      .cache()
+
+    val newVersionCount = updatedRecords.count()
+
+    val updatewriter = updatedRecords.write
+      .format("delta")
+      .mode("append")
+
+    processing.destination match {
+      case PathLocation(path) =>
+        updatewriter.save(path)
+      case TableLocation(table) =>
+        updatewriter.saveAsTable(table)
+    }
+
+    updatedRecords.unpersist()
+
+    // Derive all metrics from source-side data to ensure the identity:
+    //   inserted + updated + unchanged = recordCount
+    //
+    // updated = newVersionCount (source records that matched a current target record with
+    //           a different hash, causing the old version to be closed and a new one inserted)
+    // unchanged = source records that matched a current target record with the same hash
+    //             (after the merge, these still have IsCurrent=true in the target)
+    // inserted = genuinely new source records (no matching PK in target)
+    // deleted = target-side metric from whenNotMatchedBySource (reported separately)
+    val updated = newVersionCount
+    val unchanged = source.as("src")
+      .join(
+        deltaTable.toDF
+          .filter(col(s"${env.SystemFieldPrefix}IsCurrent") === true)
+          .as("tgt"),
+        col(s"src.${processing.primaryKeyColumnName}") === col(s"tgt.${processing.primaryKeyColumnName}")
+      )
+      .count()
+    val inserted = recordCount - updated - unchanged
+
+    val metricsRow = mergeMetrics.first()
+    val deleted = metricsRow.getAs[Long]("num_deleted_rows")
+
+    val summary = ProcessingSummary(
+      recordsInSlice = recordCount,
+      inserted = inserted,
+      updated = updated,
+      deleted = deleted,
+      unchanged = unchanged,
+      durationMs = System.currentTimeMillis() - processing.startTimeMs,
+      entityId = Some(processing.entity_id.toString),
+      sliceFile = None
+    )
+    DatalakeLogManager.logSummary(logger, summary)
+    None
   }
 }
