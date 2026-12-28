@@ -63,7 +63,7 @@ An empty stored hash counts as a change for Merge. The one-time Historic convers
 
 Earlier versions stored a 64 character hash. No setting or script is needed to move to the new one. There is no way back: see the [release notes](../../RELEASE_NOTES.md#v180).
 
-**Merge** does not convert anything up front. A row in a slice that still has an old hash counts as changed and is updated. A row with the same content therefore gets the name of the new slice file in `source_filename` this one time. Rows that are in no slice keep the old hash.
+**Merge** does not convert anything up front. A row in a slice that still has an old hash counts as changed and is updated. A row with the same content therefore gets the name of the new slice file in `source_filename` this one time. When the source delivers the `metadata` system column, that value is replaced once too. Rows that are in no slice keep the old hash.
 
 **Historic** converts the table during its first load after the upgrade, before it processes the slice. Every current version gets the new hash, calculated from the values stored in the Silver table. This adds no versions, and `ValidFrom`, `ValidTo`, `IsCurrent` and `lastSeen` stay as they are. Closed versions keep the old hash. The slice is then processed as usual, so a real change gives a new version, also a change that an earlier version missed.
 
@@ -281,7 +281,7 @@ The Historic strategy adds temporal tracking columns:
 | Column | Type | Description |
 |--------|------|-------------|
 | `{prefix}ValidFrom` | Timestamp | When this version became active |
-| `{prefix}ValidTo` | Timestamp | When this version was superseded (null = current) |
+| `{prefix}ValidTo` | Timestamp | When this version was closed (`2999-12-31` for a current version) |
 | `{prefix}IsCurrent` | Boolean | Whether this is the current version |
 | `{prefix}SourceHash` | String | Hash for change detection |
 
@@ -300,14 +300,14 @@ The Historic strategy adds temporal tracking columns:
 
 ```
 Initial load:
-  Customer 123: {data_v1, ValidFrom=2024-01-01, ValidTo=null, IsCurrent=true}
+  Customer 123: {data_v1, ValidFrom=2024-01-01, ValidTo=2999-12-31, IsCurrent=true}
 
 Update received:
   Customer 123: {data_v2, ...}
 
 After processing:
   Customer 123: {data_v1, ValidFrom=2024-01-01, ValidTo=2024-06-15, IsCurrent=false}
-  Customer 123: {data_v2, ValidFrom=2024-06-15, ValidTo=null, IsCurrent=true}
+  Customer 123: {data_v2, ValidFrom=2024-06-15, ValidTo=2999-12-31, IsCurrent=true}
 ```
 
 ### When to Use
@@ -326,8 +326,8 @@ After processing, the strategy logs detailed metrics:
 | Metric | Description |
 |--------|-------------|
 | **recordsInSlice** | Total records in the source slice |
-| **inserted** | New records with no matching primary key in the target |
-| **updated** | Records that changed compared to the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. The `updated` count directly equals the number of new historical versions created in this processing run. |
+| **inserted** | Records with no current version with the same primary key in the target. A record that returns after delete inference closed it counts here too |
+| **updated** | Records that changed compared to the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. In a normal load, `updated` equals the number of new versions of existing records. When a `processing.time` is used again, more versions can be added than this number. |
 | **unchanged** | Records that matched a current target record with the same hash. No new version is created. |
 | **deleted** | Records automatically soft-deleted because they were missing from the source (via [delete inference](DELETE_INFERENCE.md)). This is a target-side metric and is not included in the source-side identity. |
 
@@ -344,7 +344,7 @@ SELECT * FROM silver.customer WHERE dlf_IsCurrent = true
 -- Point-in-time snapshot
 SELECT * FROM silver.customer
 WHERE dlf_ValidFrom <= '2024-03-15'
-  AND (dlf_ValidTo > '2024-03-15' OR dlf_ValidTo IS NULL)
+  AND dlf_ValidTo > '2024-03-15'
 
 -- Full history for a customer
 SELECT * FROM silver.customer
@@ -416,6 +416,8 @@ processing.Process()
 ### Caution
 
 The library does not validate temporal succession. Providing an earlier `processing.time` than previously processed data can result in inconsistent `ValidFrom/ValidTo` ranges in Historic mode.
+
+Using the same `processing.time` again in Historic mode can leave more than one current row for a key. With `delete_missing` on, a warning is logged when a load seems to have done this. It may not catch every case, and without `delete_missing` there is no such warning.
 
 ## Choosing a Strategy
 
