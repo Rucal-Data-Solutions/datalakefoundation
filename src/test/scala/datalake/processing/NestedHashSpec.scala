@@ -52,7 +52,7 @@ class NestedHashSpec extends AnyFunSuite with SparkSessionTest {
     val before = spark.conf.get(autoMerge, "false")
     spark.conf.set(autoMerge, evolves.toString)
     try
-      new Processing(entity, name).withHashedSource(Some(schema(silver))) { (source, _) =>
+      new Processing(entity, name).withHashedSource(Some(schema(silver))) { (source, _, _) =>
         source.source_df.select(s"${randomPrefix}SourceHash").head().getString(0)
       }
     finally spark.conf.set(autoMerge, before)

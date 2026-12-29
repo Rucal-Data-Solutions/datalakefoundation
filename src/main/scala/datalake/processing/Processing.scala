@@ -136,7 +136,7 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     */
   def getSource: DatalakeSource =
     _cachedSource.getOrElse {
-      val source = readSource(applyTransforms(_, sliceFile))
+      val (source, _) = readSource(applyTransforms(_, sliceFile))
       _cachedSource = Some(source)
       source
     }
@@ -145,14 +145,15 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     *
     * @param silver      the schema of an existing destination, the hash is taken in its types
     * @param calculating runs before any row is read, when the source delivers no hash of its own
-    * @param use         gets the source, and whether it delivers its own `SourceHash`
+    * @param use         gets the source, whether it delivers its own `SourceHash`, and the values
+    *                    it holds in the partition columns
     */
   private[processing] def withHashedSource[T](
       silver: Option[StructType],
       calculating: () => Unit = () => ()
-  )(use: (DatalakeSource, Boolean) => T): T = {
+  )(use: (DatalakeSource, Boolean, Seq[PartitionValues]) => T): T = {
     var delivered = false
-    val source = readSource { slice =>
+    val (source, partitions) = readSource { slice =>
       val frame = transformSlice(
         slice,
         sliceFile,
@@ -172,7 +173,7 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
       hashed.cache()
     }
     _coreSource = Some(source)
-    try use(source, delivered)
+    try use(source, delivered, partitions)
     finally release(source.source_df)
   }
 
@@ -183,7 +184,9 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
       ()
     }
 
-  private def readSource(transform: DataFrame => DataFrame): DatalakeSource = {
+  private def readSource(
+      transform: DataFrame => DataFrame
+  ): (DatalakeSource, Seq[PartitionValues]) = {
     logger.debug(
       s"getSource called by ${Thread.currentThread().getName}" +
         " - computing source"
@@ -218,14 +221,15 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
       getWatermarkValues(transformedDF, watermarkColumns)
     val current_watermark_values =
       getCurrentWatermarkValues(watermarkColumns)
-    val part_values = getPartitionValues(transformedDF)
+    val partitions = getPartitionValues(transformedDF)
 
-    new DatalakeSource(
+    val source = new DatalakeSource(
       transformedDF,
       new_watermark_values,
-      part_values,
+      partitionColumns(partitions),
       current_watermark_values
     )
+    (source, partitions.map(_._1))
   }
 
   private def getWatermarkValues(slice: DataFrame, wm_columns: Array[Watermark]): Option[Array[(Watermark, Any)]] = {
@@ -249,19 +253,29 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     } else None
   }
 
-  private def getPartitionValues(slice: DataFrame): Option[List[(String, String)]] = {
-    val part_columns = entity.getPartitionColumns
-
-    if (part_columns.nonEmpty) {
-      val partitionValues = part_columns.flatMap { column =>
-        val values = slice.select(column).distinct().as[String].collect().map(value => s""""${value}"""")
-        if (values.nonEmpty) Some((column, values.mkString(","))) else None
-      }.toList
-      Some(partitionValues)
-    } else {
-      None
+  // Per partition column the values of the slice, and the same values as text.
+  private def getPartitionValues(slice: DataFrame): Seq[(PartitionValues, Array[String])] =
+    entity.getPartitionColumns.map { column =>
+      val value = col(quoted(column))
+      // The text is taken from the distinct values, which have -0.0 as 0.0.
+      val rows = slice.select(value).distinct().select(value, value.cast(StringType)).collect()
+      val texts = rows.map(_.getString(1))
+      // Delta and Spark store an empty string in a partition column as null.
+      val holdsNull = texts.exists(text => text == null || text.isEmpty)
+      val values = rows.toSeq.filterNot(_.isNullAt(0)).map(_.get(0))
+      (PartitionValues(column, values, holdsNull), texts)
     }
-  }
+
+  // The values as SQL text, for strategies outside the core. A null reads as "null" here.
+  private def partitionColumns(
+      partitions: Seq[(PartitionValues, Array[String])]
+  ): Option[List[(String, String)]] =
+    if (partitions.isEmpty) None
+    else
+      Some(partitions.toList.collect {
+        case (partition, texts) if texts.nonEmpty =>
+          (partition.column, texts.map(text => s""""$text"""").mkString(","))
+      })
 
   /**
     * Calculates the source hash for the input dataset.

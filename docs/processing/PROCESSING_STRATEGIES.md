@@ -210,7 +210,7 @@ Incremental processing using Delta Lake MERGE operations. Handles inserts, updat
 2. **Subsequent runs**:
    - An empty slice changes nothing in the destination. `allow_empty_full_load` has no effect on Merge
    - Matches records by primary key
-   - Applies partition filters to limit merge scope
+   - Applies [partition filters](#partition-filters) to limit merge scope
    - Executes merge with these rules:
 
 | Condition | Action |
@@ -229,6 +229,15 @@ In these rules an empty (null) `deleted` flag in the target counts as not delete
 Unchanged rows do not appear in Change Data Feed. Without deletion vectors, Delta may still rewrite files that hold matched rows, unchanged ones included, so the gain in load time varies.
 
 > **Note:** A deleted row is restored whenever a slice delivers it as not deleted. Loading an old slice again can bring back a row that was rightly deleted later.
+
+### Partition filters
+
+For an entity with `partition` columns, Merge and Historic only look for matching rows in the partitions that the slice holds.
+
+- An empty partition value (null, or an empty string, which is stored as null) is matched like any other value.
+- Values from the slice are compared in the data type of the partition column in the Silver table. With Merge, for example, the text `07` matches the integer partition `7`. A value that cannot be converted to that type matches no stored row.
+
+No configuration is needed.
 
 ### When to Use
 
@@ -291,6 +300,7 @@ The Historic strategy adds temporal tracking columns:
 2. **Subsequent runs**:
    - An empty slice changes nothing in the destination. `allow_empty_full_load` has no effect on Historic
    - Matches on primary key WHERE `IsCurrent = true`
+   - Applies [partition filters](#partition-filters) to limit merge scope
    - When source hash differs from target:
      - Close current version: Set `ValidTo` and `IsCurrent = false`
      - Insert new version with updated values

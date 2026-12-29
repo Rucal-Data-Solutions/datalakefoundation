@@ -28,6 +28,34 @@ Merge now only writes rows that change. There is no setting for this.
 
 See [Merge Strategy](docs/processing/PROCESSING_STRATEGIES.md#merge-strategy) for the rules.
 
+### Empty and special partition values
+
+This applies to Merge and Historic entities with `partition` columns.
+
+- A row with an empty partition value (null, or an empty string, which is stored as null) was not found again on the next load, so every load that delivered it added another copy. It is now matched like any other row.
+- Partition values with a quote or a backslash made the load fail or miss rows. They now work.
+- Partition values in the slice are compared in the data type of the partition column in the Silver table. With Merge, for example, the text `07` matches the integer partition `7`.
+- With `delete_missing`, rows with an empty partition value are now checked when the slice holds rows with an empty partition value. Rows that are missing there are marked as deleted. Before, they were never marked.
+
+**Copies that earlier versions stored are not removed.** To find them, run the query for the strategy of the entity. Replace `silver.customer` with your table, `PK_customer` with `PK_<destination>` and `dlf_` with your system field prefix.
+
+```sql
+-- Merge: primary keys with more than one row
+SELECT PK_customer, COUNT(*) AS copies
+FROM silver.customer
+GROUP BY PK_customer
+HAVING COUNT(*) > 1;
+
+-- Historic: primary keys with more than one current row
+SELECT PK_customer, COUNT(*) AS copies
+FROM silver.customer
+WHERE dlf_IsCurrent = true
+GROUP BY PK_customer
+HAVING COUNT(*) > 1;
+```
+
+A later change to such a key is applied to every copy, so the copies stay until you remove them.
+
 ### Existing tables
 
 - **Historic** converts all current versions once, during the first load after the upgrade, without adding versions. Closed versions keep the old hash. The table then carries the property `datalakefoundation.sourceHash`.
@@ -53,6 +81,8 @@ See [Merge Strategy](docs/processing/PROCESSING_STRATEGIES.md#merge-strategy) fo
 | **Models that use `SourceHash`** | They see other values. |
 | **Stream entities** | They keep the old hash until the stream plugin is updated. Do not let a stream entity and a Merge or Historic entity of this version write the same table. |
 | **Moving an entity from Merge or Historic to `stream`** | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
+| **Partitioned Merge and Historic tables** | Check for copies of rows with an empty partition value and remove them. See [Empty and special partition values](#empty-and-special-partition-values). |
+| **`delete_missing` with empty partition values** | The first loads after the upgrade can mark rows as deleted that were never marked before. |
 
 ---
 

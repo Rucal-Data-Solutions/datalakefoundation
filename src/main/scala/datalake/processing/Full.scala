@@ -121,7 +121,7 @@ final object Full extends ProcessStrategy {
     // First, so that a refused load reads, writes and creates nothing.
     val silver = refuseNonDeltaDestination(processing.destination)
 
-    processing.withHashedSource(silver) { (source, delivered) =>
+    processing.withHashedSource(silver) { (source, delivered, _) =>
       (delivered, load(processing, source.source_df))
     }
   }

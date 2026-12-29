@@ -37,7 +37,10 @@ final object Historic extends ProcessStrategy {
       processing.withHashedSource(
         Some(silver),
         () => HashMigration.checkFormat(processing.destination, marker)
-      )((source, delivered) => load(processing, source, delivered, marker))
+      ) { (source, delivered, partitions) =>
+        val condition = PartitionCondition(partitions, silver)
+        load(processing, source, delivered, marker, condition)
+      }
     }
   }
 
@@ -45,22 +48,16 @@ final object Historic extends ProcessStrategy {
       processing: Processing,
       datalake_source: DatalakeSource,
       delivered: Boolean,
-      marker: Option[String]
+      marker: Option[String],
+      partitionFilterColumn: Option[Column]
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env: Environment = processing.environment
 
     val source: DataFrame = datalake_source.source_df
     val recordCount = source.count()
 
-    val partition_filters: Array[String] = datalake_source.partition_columns match {
-      case Some(part) => part.toArray.map(c => s"target.${c._1} IN(${c._2.toString()})")
-      case None => Array.empty[String]
-    }
-    
     if (marker.isEmpty && !delivered && recordCount > 0) HashMigration.convert(processing)
 
-    val explicit_partFilter = partition_filters.mkString(" AND ")
-    val partitionFilterColumn = if (partition_filters.nonEmpty) Some(expr(explicit_partFilter)) else None
     val hash = s"${env.SystemFieldPrefix}SourceHash"
     val stored = col(s"target.`$hash`")
     val calculated = col(s"source.`$hash`")
@@ -118,12 +115,13 @@ final object Historic extends ProcessStrategy {
       logger.debug("Starting Historic Merge operation")
 
       // merge operation for SCD Type 2
+      val currentOfKey = expr(
+        s"target.${processing.primaryKeyColumnName} = source.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = true"
+      )
       val mergeBuilder = deltaTable.as("target")
         .merge(
           source.as("source"),
-          s"target.${processing.primaryKeyColumnName} = source.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = true" +
-          (if (partition_filters.nonEmpty) 
-            s" AND $explicit_partFilter" else "")
+          partitionFilterColumn.fold(currentOfKey)(currentOfKey && _)
         )
         .whenMatched(closes)
         .updateExpr(
