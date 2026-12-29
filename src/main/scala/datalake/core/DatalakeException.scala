@@ -14,3 +14,9 @@ case class ConcurrentLoadException(message: String, cause: Throwable)
     extends DatalakeException(message, Level.ERROR) {
   initCause(cause)
 }
+
+/** A key that a load would move has more than one row outside the partitions of the slice. Moving
+  * would overwrite all of them. Nothing was written.
+  */
+case class RepeatedKeyException(message: String)
+    extends DatalakeException(message, Level.ERROR)

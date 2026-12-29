@@ -45,6 +45,7 @@ processing.Process(Full)
 
 - Falls back to a full load when the Silver table does not exist.
 - Optionally filters on partition values present in the slice to limit the merge scope.
+- Moves the row of a key that arrives in another partition, when the partition can change while the key stays the same. Set `move_keys` to `false` to keep a row per partition. See [Moved Keys in Merge](docs/processing/PROCESSING_STRATEGIES.md#moved-keys-in-merge).
 - Logs warnings on schema drifts.
 - Applies upsert logic based on a computed primary key and a source hash:
   - Marked-as-deleted source rows update the target to deleted.
