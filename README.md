@@ -60,7 +60,7 @@ processing.Process(Full)
 - First run defaults to a full load.
 - Subsequent runs match on primary key where `IsCurrent = true`.
 - Changed rows are closed off (`ValidTo` set, `IsCurrent = false`) and a new row is inserted.
-- New versions are appended to the Silver table.
+- Closing old versions and adding new ones happens in one commit.
 
 ### 3.4. Streaming processing
 

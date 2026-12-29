@@ -2,14 +2,14 @@
 
 ## v1.8.0
 
-This release changes how `SourceHash` is calculated, and Merge no longer writes unchanged rows. No setting or script is needed to move existing tables. **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
+This release changes how `SourceHash` is calculated, Merge no longer writes unchanged rows, and a Historic load is written in one commit. No setting or script is needed to move existing tables. **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
 
 ### New source hash
 
 The old hash joined all values as text and skipped empty ones, so that different rows could get the same hash and a change went unnoticed. For example, a value that moved from one column to the next was not seen. The new hash keeps track of which column each value belongs to.
 
 - The value is now `x1:` followed by 16 hexadecimal characters.
-- It describes the values as the Silver table stores them. A difference that disappears when a value is converted to the data type of the column is no change for Merge. A Historic load still fails on a data type that differs from the Silver column.
+- It describes the values as the Silver table stores them. A difference that disappears when a value is converted to the data type of the column is no change.
 - The hash itself no longer depends on ANSI mode or the session time zone.
 - A new column that is still empty, or another column order, does not change it.
 - A `SourceHash` delivered by the source is left as it is.
@@ -27,6 +27,20 @@ Merge now only writes rows that change. There is no setting for this.
 - Without deletion vectors, Delta may still rewrite files that hold matched rows, so the gain in load time varies.
 
 See [Merge Strategy](docs/processing/PROCESSING_STRATEGIES.md#merge-strategy) for the rules.
+
+### Historic loads are one commit
+
+Closing old versions, adding new ones and marking deletes used to take separate steps. They now happen in one commit: all of it is written, or nothing. The one-time conversion of the source hash is still a commit of its own.
+
+- A load with nothing to change writes no commit, also when the same slice is loaded again with the same `processing.time`.
+- A key that moves to another partition gets its old version closed and one new version added. Before, both stayed current.
+- A key with more than one current row is repaired when it arrives in a slice again: its current rows in the partitions of the slice are closed, one new version is added and a warning is logged.
+- A load that meets changes of another load on the same keys stops with `ConcurrentLoadException` and writes nothing.
+- A delivered primary key that occurs more than once in the slice, while the table already has it, fails with `DuplicateBusinesskeyException`.
+- A delivered key is compared in the data type of the key column in the table.
+- Without schema evolution, a new column or nested field in the slice is left out. A missing column or nested field makes the load fail before anything is written. Data types that differ are converted to those of the table where Delta allows it.
+
+See [Historic Strategy](docs/processing/PROCESSING_STRATEGIES.md#historic-strategy-scd-type-2) for the rules and the known limits.
 
 ### Empty and special partition values
 
@@ -54,7 +68,7 @@ GROUP BY PK_customer
 HAVING COUNT(*) > 1;
 ```
 
-A later change to such a key is applied to every copy, so the copies stay until you remove them.
+With Merge, a later change to such a key is applied to every copy, so the copies stay until you remove them. Historic repairs a key when it arrives in a slice again, see [More Than One Current Row](docs/processing/PROCESSING_STRATEGIES.md#more-than-one-current-row). Copies of keys that do not arrive again stay.
 
 ### Existing tables
 
@@ -82,6 +96,9 @@ A later change to such a key is applied to every copy, so the copies stay until 
 | **Stream entities** | They keep the old hash until the stream plugin is updated. Do not let a stream entity and a Merge or Historic entity of this version write the same table. |
 | **Moving an entity from Merge or Historic to `stream`** | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
 | **Partitioned Merge and Historic tables** | Check for copies of rows with an empty partition value and remove them. See [Empty and special partition values](#empty-and-special-partition-values). |
+| **Historic keys that moved to another partition before** | They can have a current row in both partitions. Find them with the Historic query above. A load only repairs them when its slice holds both partitions, see [More Than One Current Row](docs/processing/PROCESSING_STRATEGIES.md#more-than-one-current-row). |
+| **Retries of Historic loads** | Retry on `ConcurrentLoadException` as well as on Delta's concurrency errors. |
+| **Delivered primary keys** | Check for Historic entities whose source changed the type of its key, for example from text to number. Keys that are written differently no longer match. |
 | **`delete_missing` with empty partition values** | The first loads after the upgrade can mark rows as deleted that were never marked before. |
 
 ---

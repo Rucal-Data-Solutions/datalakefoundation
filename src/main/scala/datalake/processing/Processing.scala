@@ -147,10 +147,12 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
     * @param calculating runs before any row is read, when the source delivers no hash of its own
     * @param use         gets the source, whether it delivers its own `SourceHash`, and the values
     *                    it holds in the partition columns
+    * @param deliveredKey gets whether the source delivers its own primary key, before `use` runs
     */
   private[processing] def withHashedSource[T](
       silver: Option[StructType],
-      calculating: () => Unit = () => ()
+      calculating: () => Unit = () => (),
+      deliveredKey: Boolean => Unit = _ => ()
   )(use: (DatalakeSource, Boolean, Seq[PartitionValues]) => T): T = {
     var delivered = false
     val (source, partitions) = readSource { slice =>
@@ -159,6 +161,8 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
         sliceFile,
         input => {
           delivered = Utils.hasColumn(input, sourceHashField)
+          // The library adds its primary key in a later step.
+          deliveredKey(Utils.hasColumn(input, primaryKeyColumnName))
           // Holds the place of the hash, which needs the final columns.
           if (delivered) input
           else {

@@ -168,18 +168,19 @@ class HistoricMetricsSpec extends AnyFunSuite with SparkSessionTest with Summary
   }
 
   Seq(false, true).foreach { inferDeletes =>
-    test(s"the new versions are a blind append, delete_missing $inferDeletes") {
+    test(s"closing and adding versions is one merge, delete_missing $inferDeletes") {
       val e = entity(inferDeletes = inferDeletes)
       load(e, three)
-      load(e, Seq(Rec(1, "A"), Rec(2, "b", seq = 200L), Rec(3, "c")))
-
-      val append = DeltaTable
+      def last = DeltaTable
         .forPath(spark, e.getOutput.silver.asInstanceOf[PathLocation].path)
         .history(1)
         .head()
+      val before = last.getAs[Long]("version")
 
-      append.getAs[String]("operation") shouldBe "WRITE"
-      append.getAs[Boolean]("isBlindAppend") shouldBe true
+      load(e, Seq(Rec(1, "A"), Rec(2, "b", seq = 200L), Rec(3, "c")))
+
+      last.getAs[String]("operation") shouldBe "MERGE"
+      last.getAs[Long]("version") shouldBe before + 1
     }
   }
 
@@ -194,48 +195,16 @@ class HistoricMetricsSpec extends AnyFunSuite with SparkSessionTest with Summary
     report(e, slice, time) shouldBe Seq(metrics(records = 3, unchanged = 3))
   }
 
-  test("a processing time that is used again gives no negative counts with delete inference") {
+  test("a processing time that is used again gives exact counts with delete inference") {
     val e = entity(inferDeletes = true)
     load(e, Seq(Rec(1, "a"), Rec(2, "b"), Rec(3, "c", seq = 200L)))
     val changed = Seq(Rec(1, "A", seq = 200L), Rec(2, "B", seq = 200L))
     load(e, changed :+ Rec(3, "c", seq = 200L), time)
 
-    // The versions closed by the earlier run carry the same time, so which of the closed
-    // rows were changed and which deleted cannot be told apart.
-    val (Seq(reported), warned) = logged(Historic)(load(e, changed, time)): @unchecked
+    report(e, changed, time) shouldBe Seq(metrics(records = 2, deleted = 1, unchanged = 2))
+    report(e, changed, time) shouldBe Seq(metrics(records = 2, unchanged = 2))
 
-    warned.filter(_.contains("Check the table")) should have size 1
-
-    reported.values.filter(_ < 0) shouldBe empty
-    reported("inserted") + reported("updated") + reported("unchanged") shouldBe 2
-    reported("updated") + reported("deleted") shouldBe 1
-  }
-
-  test("a normal load with delete inference does not warn about the table") {
-    val e = entity(inferDeletes = true)
-    load(e, three)
-
-    warnings(Historic)(load(e, Seq(Rec(1, "A", seq = 200L), Rec(2, "b")))).filter(
-      _.contains("Check the table")
-    ) shouldBe empty
-  }
-
-  private def counts(records: Long, inserted: Long, closed: Long, newVersions: Option[Long]) = {
-    val s = Historic.summarize(records, inserted, closed, newVersions)
-    (s.inserted, s.updated, s.deleted, s.unchanged)
-  }
-
-  test("the counts stay within the slice whatever the raw numbers are") {
-    // inserted, updated, deleted, unchanged
-    counts(5, inserted = 1, closed = 2, newVersions = None) shouldBe ((1, 2, 0, 2))
-    counts(5, inserted = 1, closed = 5, newVersions = Some(2L)) shouldBe ((1, 2, 3, 2))
-    // Duplicate current rows in the destination: more closed than the slice has left.
-    counts(3, inserted = 1, closed = 4, newVersions = None) shouldBe ((1, 2, 0, 0))
-    counts(3, inserted = 1, closed = 4, newVersions = Some(4L)) shouldBe ((1, 2, 2, 0))
-    // More new versions than closed, as with a reused processing time.
-    counts(3, inserted = 0, closed = 1, newVersions = Some(2L)) shouldBe ((0, 1, 0, 2))
-    // Metrics inflated or off after stage retries.
-    counts(3, inserted = 7, closed = 2, newVersions = None) shouldBe ((3, 0, 0, 0))
-    counts(3, inserted = -1, closed = -1, newVersions = Some(0L)) shouldBe ((0, 0, 0, 3))
+    current(e) shouldBe Map(1 -> "A", 2 -> "B")
+    read(e).count() shouldBe 5
   }
 }
