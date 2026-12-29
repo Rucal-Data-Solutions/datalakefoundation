@@ -161,10 +161,8 @@ final object Historic extends ProcessStrategy {
       if (delivered) classified()
       else HashMigration.convertingOnStop(processing)(() => classified())
 
-    // A key can only have rows elsewhere when its partition can change while the key stays.
     val businessKeys = processing.getEntity.Columns("businesskey").map(_.Name)
-    val canMove = partitions.nonEmpty && (keyDelivered ||
-      !partitions.forall(p => businessKeys.exists(_.equalsIgnoreCase(p.column))))
+    val canMove = MovedKeys.canMove(partitions, businessKeys, keyDelivered)
 
     val classification = inSlice match {
       case Some(here) if canMove && inPartitions.counts.keys(New) > 0 =>

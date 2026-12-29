@@ -4,6 +4,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{ DataFrame, Column, Row, SaveMode }
+import org.apache.spark.sql.expressions.UserDefinedFunction
 
 import java.util.TimeZone
 import java.time.LocalDateTime
@@ -23,9 +24,20 @@ final object Merge extends ProcessStrategy {
 
   def Process(
       processing: Processing
+  )(implicit spark: SparkSession): Option[StreamingQuery] =
+    run(processing)
+
+  /** @param broadcastRows
+    *   the largest number of rows or keys that is broadcast
+    */
+  private[processing] def run(
+      processing: Processing,
+      broadcastRows: Long = HistoricClassification.BroadcastKeys
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env:Environment = processing.environment
 
+    // Read first, so that a wrong value also fails the first run.
+    val moveKeys = processing.moveKeys
     val isFirstRun = this.isFirstRun(processing.destination)
 
     if (isFirstRun) {
@@ -37,16 +49,26 @@ final object Merge extends ProcessStrategy {
         case PathLocation(path) => DeltaTable.forPath(path).toDF.schema
         case TableLocation(table) => DeltaTable.forName(table).toDF.schema
       }
-      processing.withHashedSource(Some(silver))((source, _, partitions) =>
-        load(processing, source, PartitionCondition(partitions, silver))
-      )
+      var keyDelivered = false
+      processing.withHashedSource(Some(silver), deliveredKey = found => keyDelivered = found) {
+        (source, _, partitions) =>
+          load(processing, source, partitions, silver, moveKeys, keyDelivered, broadcastRows)
+      }
     }
   }
+
+  // A function, so that a long list of keys does not end up in the plan and the commit.
+  private def isOneOf(keys: Set[String]): UserDefinedFunction =
+    udf((key: String) => keys.contains(key))
 
   private def load(
       processing: Processing,
       datalake_source: DatalakeSource,
-      partitionFilterColumn: Option[Column]
+      partitions: Seq[PartitionValues],
+      silver: StructType,
+      moveKeys: Boolean,
+      keyDelivered: Boolean,
+      broadcastRows: Long
   )(implicit
       spark: SparkSession
   ): Option[StreamingQuery] = {
@@ -61,6 +83,50 @@ final object Merge extends ProcessStrategy {
       case TableLocation(table) => DeltaTable.forName(table)
     }
     val deltaTable = destinationTable()
+    val partitionFilterColumn = PartitionCondition(partitions, silver)
+    val sameKey =
+      expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName}")
+
+    val businessKeys = processing.getEntity.Columns("businesskey").map(_.Name)
+    val moved = partitionFilterColumn
+      .filter(_ => moveKeys)
+      .filter(_ => MovedKeys.canMove(partitions, businessKeys, keyDelivered))
+      .flatMap { here =>
+        MovedKeys.find(
+          source.select(col(HistoricClassification.quoted(processing.primaryKeyColumnName))),
+          recordCount,
+          deltaTable.toDF,
+          processing.primaryKeyColumnName,
+          partitions,
+          here,
+          sameKey,
+          broadcastRows
+        )
+      }
+    // Moving such a key would overwrite every one of its rows with the same content.
+    moved.filter(_.repeated > 0).foreach { m =>
+      throw RepeatedKeyException(
+        s"${m.repeated} key(s) of the slice have no row in the partitions of the slice and " +
+          s"more than one row outside them in ${processing.destination}. Nothing was written. " +
+          "Remove the extra rows, or set \"move_keys\" to false in the settings of the entity " +
+          "to keep a row per partition."
+      )
+    }
+    // The partitions of the slice and of the rows that are to move.
+    val reach = moved.fold(partitionFilterColumn)(m => PartitionCondition(m.partitions, silver))
+    // Outside the slice, a key that has its row in the slice does not match its other row.
+    val inReach: Option[Column] = moved.filter(_.kept.nonEmpty) match {
+      case Some(m) =>
+        logger.warn(
+          s"${m.kept.size} keys have a row in a partition of the slice and another one elsewhere " +
+            s"in ${processing.destination}. The other row is left as it is."
+        )
+        val own = col(s"source.${processing.primaryKeyColumnName}").cast(StringType)
+        for (all <- reach; here <- partitionFilterColumn)
+          yield all && (coalesce(here, lit(false)) || !isOneOf(m.kept)(own))
+      case None => reach
+    }
+    val matching = inReach.fold(sameKey)(sameKey && _)
     // Build the watermark window condition to scope delete detection
     // This creates a filter like: target.watermark_col >= previousValue AND target.watermark_col <= currentValue
     val watermarkCondition = watermarkWindowCondition(
@@ -119,7 +185,7 @@ final object Merge extends ProcessStrategy {
       if (!hasDeletedColumn(target)) 0L
       else
         select(
-          partitionFilterColumn
+          reach
             .fold(target)(target.filter)
             .filter(
               col(s"target.${env.SystemFieldPrefix}deleted") === true &&
@@ -134,8 +200,7 @@ final object Merge extends ProcessStrategy {
         source
           .filter(!(col(s"${env.SystemFieldPrefix}deleted") <=> true))
           .as("source"),
-        col(s"target.${processing.primaryKeyColumnName}") ===
-          col(s"source.${processing.primaryKeyColumnName}"),
+        matching,
         "left_anti"
       )
     val mayDelete = softDeletes > 0 || deleteCondition.isDefined
@@ -155,18 +220,18 @@ final object Merge extends ProcessStrategy {
       else "false"
     // A matched row that no clause takes is not written: unchanged rows, and deletes of rows
     // that are deleted already.
-    val sameKey =
-      expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName}")
+    val changed = expr(s"NOT ($sameHash) OR $targetDeleted")
+    // A row outside the slice has moved, also when a delivered hash stayed the same.
+    val toUpdate = partitionFilterColumn
+      .filter(_ => moved.isDefined)
+      .fold(changed)(here => changed || !coalesce(here, lit(false)))
     val mergeBuilder = deltaTable
       .as("target")
-      .merge(
-        source.as("source"),
-        partitionFilterColumn.fold(sameKey)(sameKey && _)
-      )
+      .merge(source.as("source"), matching)
       .whenMatched(s"$sourceDeleted AND NOT ($targetDeleted)")
       .update(Map(s"${env.SystemFieldPrefix}deleted" -> lit(true), s"${env.SystemFieldPrefix}lastSeen" -> col(s"source.${env.SystemFieldPrefix}lastSeen")))
       // Deletes are left out: they often carry only the key, and would empty the row.
-      .whenMatched(s"NOT ($sourceDeleted) AND (NOT ($sameHash) OR $targetDeleted)")
+      .whenMatched(expr(s"NOT ($sourceDeleted)") && toUpdate)
       .updateAll()
       .whenNotMatched(s"source.${env.SystemFieldPrefix}deleted = false")
       .insertAll()
