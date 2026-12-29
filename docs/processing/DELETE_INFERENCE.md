@@ -63,6 +63,8 @@ Missing records are marked as deleted:
 - `{prefix}lastSeen = <processing_time>`
 - For Historic: `{prefix}IsCurrent = false`, `{prefix}ValidTo = <processing_time>`
 
+Historic marks deletes in the same commit as the other changes of the load.
+
 ## Safety Filters
 
 Delete inference applies multiple safety filters to prevent accidental deletions:
@@ -90,7 +92,7 @@ Records with an empty partition value are only considered when the slice also ho
 (target.Region IN ('EMEA', 'APAC') OR target.Region IS NULL)
 ```
 
-With several partition columns, a record has to pass this filter for each column. See [Partition filters](PROCESSING_STRATEGIES.md#partition-filters).
+With several partition columns, a record has to pass this filter for each column. The values are collected per column, so a partition that combines them is included even when the slice has no record for that combination. With `(EMEA, 2024)` and `(APAC, 2025)` in the slice, records in `(EMEA, 2025)` and `(APAC, 2024)` are considered too, and are marked as deleted when they fall in the watermark window. See [Partition filters](PROCESSING_STRATEGIES.md#partition-filters).
 
 ### Not Already Deleted
 
@@ -147,6 +149,10 @@ Current:  2024-12-31  (11 month gap)
 ```
 
 If the source system only provides recent changes, records modified in the middle of this gap may be incorrectly marked as deleted. Design your watermark expressions to minimize gaps.
+
+### Rows Added by Another Load
+
+With Historic, a row that another load adds inside the delete window while this load runs can be marked as deleted. Such a row is not counted in `deleted` in the load summary.
 
 ## Rows That Come Back
 

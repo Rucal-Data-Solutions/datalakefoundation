@@ -47,10 +47,10 @@ It does not cover the primary key, `SourceHash`, `lastSeen`, `source_filename`, 
 | Other column order, or other letter case in a column name | No |
 | Fields of a nested structure in another order | No |
 | `0.0` becomes `-0.0` in a floating point column | No, the two are equal. Inside a nested structure, array or map it is a change |
-| A difference that disappears when the value is converted to the data type of the Silver column, such as `'005'` in an integer column or more decimals than the column keeps | No for Merge. Historic does not convert: a data type that differs from the Silver column makes the load fail, even when nothing changed |
-| A value that the Silver column cannot hold | Yes, and the load fails when it writes the row (Historic already fails on the data type). With `spark.sql.storeAssignmentPolicy` set to `LEGACY`, Merge stores an empty (null) value instead, and the row counts as changed once |
+| A difference that disappears when the value is converted to the data type of the Silver column, such as `'005'` in an integer column or more decimals than the column keeps | No |
+| A value that the Silver column cannot hold | Yes, and the load fails when it writes the row. With `spark.sql.storeAssignmentPolicy` set to `LEGACY`, an empty (null) value is stored instead, and the row counts as changed once |
 | Letter case changes in text with a case-insensitive collation | Yes |
-| A new column while Delta schema evolution is off | No for Merge, which does not store it. A Historic load fails, even when nothing changed |
+| A new column while Delta schema evolution is off | No. The column is not stored |
 | A column or nested field that holds a value in Silver is missing from the slice | Yes, once. Historic gives the row one new version without the value |
 
 The hash itself does not depend on ANSI mode or the time zone of the session. Data types, calculated columns and transformations can give another value under another setting, and that is a change.
@@ -65,7 +65,7 @@ Earlier versions stored a 64 character hash. No setting or script is needed to m
 
 **Merge** does not convert anything up front. A row in a slice that still has an old hash counts as changed and is updated. A row with the same content therefore gets the name of the new slice file in `source_filename` this one time. When the source delivers the `metadata` system column, that value is replaced once too. Rows that are in no slice keep the old hash.
 
-**Historic** converts the table during its first load after the upgrade, before it processes the slice. Every current version gets the new hash, calculated from the values stored in the Silver table. This adds no versions, and `ValidFrom`, `ValidTo`, `IsCurrent` and `lastSeen` stay as they are. Closed versions keep the old hash. The slice is then processed as usual, so a real change gives a new version, also a change that an earlier version missed.
+**Historic** converts the table during its first load after the upgrade, before it processes the slice. Every current version gets the new hash, calculated from the values stored in the Silver table. The conversion is a commit of its own. It adds no versions, and `ValidFrom`, `ValidTo`, `IsCurrent` and `lastSeen` stay as they are. Closed versions keep the old hash. The slice is then processed as usual, so a real change gives a new version, also a change that an earlier version missed.
 
 - A load with an empty slice converts nothing.
 - A current row that is marked as deleted is restored when the slice delivers it as not deleted.
@@ -232,10 +232,11 @@ Unchanged rows do not appear in Change Data Feed. Without deletion vectors, Delt
 
 ### Partition filters
 
-For an entity with `partition` columns, Merge and Historic only look for matching rows in the partitions that the slice holds.
+For an entity with `partition` columns, Merge and Historic only look for matching rows in the partitions that the slice holds. Historic also looks in the other partitions for a key that can [move](#keys-that-move-to-another-partition).
 
 - An empty partition value (null, or an empty string, which is stored as null) is matched like any other value.
 - Values from the slice are compared in the data type of the partition column in the Silver table. With Merge, for example, the text `07` matches the integer partition `7`. A value that cannot be converted to that type matches no stored row.
+- With several partition columns, the values are collected per column. The partitions that are searched are every combination of those values, also combinations that are not in the slice. This matters for [delete inference](DELETE_INFERENCE.md#partition-filter).
 
 No configuration is needed.
 
@@ -305,6 +306,70 @@ The Historic strategy adds temporal tracking columns:
      - Close current version: Set `ValidTo` and `IsCurrent = false`
      - Insert new version with updated values
    - New records (no PK match) are inserted directly
+   - With `delete_missing`, current rows that are missing from the slice are closed and marked as deleted (see [Delete Inference](DELETE_INFERENCE.md))
+
+### One Commit per Load
+
+On an existing table, closing old versions, adding new versions and marking deletes happen in one commit. All of it is written, or nothing. The one-time [conversion of the source hash](#tables-written-by-earlier-versions) is a separate commit.
+
+A load with nothing to change writes no commit, for example the same slice again with the same `processing.time`.
+
+### Delivered Primary Keys
+
+A source can deliver its own primary key column (`PK_<destination>`).
+
+- A delivered key is compared in the data type of the key column in the Silver table. When a source changes its key from text to number, the stored text `07` and the delivered number `7` are different keys.
+- When a delivered key occurs more than once in the slice and the table already has a current row for it, the load fails with `DuplicateBusinesskeyException` and nothing is written.
+- When such a key is new to the table, every row of it is added.
+
+### Keys That Move to Another Partition
+
+When a key arrives in another partition, its old current version is closed and one new version is added.
+
+This applies when the partition of a key can change while the key stays the same: the source delivers the primary key, or at least one partition column is not a `businesskey`. Otherwise another partition value gives another primary key, which is a new record.
+
+### More Than One Current Row
+
+A key can already have more than one current row. When it arrives in a slice again, its current rows in the [partitions of the slice](#partition-filters) are closed, one new version is added and a warning is logged. This also happens when the content did not change. The closed rows stay in the history.
+
+Current rows in a partition that the slice does not hold stay current, as long as the key also has a current row in a partition of the slice. They are repaired by a slice that holds all those partitions and delivers the key.
+
+A key that does not arrive again keeps its copies. To find keys with more than one current row, replace `<table>` with your table, `<key column>` with `PK_<destination>` and `<prefix>` with your system field prefix:
+
+```sql
+SELECT <key column>, COUNT(*) AS current_rows
+FROM <table>
+WHERE <prefix>IsCurrent = true
+GROUP BY <key column>
+HAVING COUNT(*) > 1;
+```
+
+### Loads at the Same Time
+
+A load stops with `ConcurrentLoadException` when another load changed the same keys in the meantime, for example:
+
+- it already applied the same change
+- it added the same new key with other content, in a partition that this load searches
+- it closed or moved a row that this load was about to close
+
+Nothing is written by the load that stops, and it can be run again. Delta's own concurrency errors are passed on unchanged, so let a retry handle both.
+
+Known limits:
+
+- Not every overlap stops a load. When another load has already written a different change to a key that this load also changes, that version can be closed and replaced by the version of this load.
+- Two loads at the same time that each add the same new key in different partitions can leave two current rows. The query under [More Than One Current Row](#more-than-one-current-row) finds them.
+- With `delete_missing`, see the [limit on concurrent loads](DELETE_INFERENCE.md#rows-added-by-another-load).
+
+### Columns and Data Types
+
+With Delta schema evolution (`spark.databricks.delta.schema.autoMerge.enabled`) off:
+
+- A new column or nested field in the slice is left out.
+- A column or nested field of the Silver table that is missing from the slice makes the load fail before anything is written.
+
+A data type that differs from the Silver column is converted to the type of the column where Delta allows it.
+
+With schema evolution on, new columns are only added by a load that has something to write. On Databricks Runtime 17.3 this includes a new field inside an existing structure. With open source Delta 4.0, a load that has such a field and something to write fails and writes nothing.
 
 ### Version Lifecycle
 
@@ -337,8 +402,8 @@ After processing, the strategy logs detailed metrics:
 |--------|-------------|
 | **recordsInSlice** | Total records in the source slice |
 | **inserted** | Records with no current version with the same primary key in the target. A record that returns after delete inference closed it counts here too |
-| **updated** | Records that changed compared to the current target version. Each updated record closes the previous version (sets ValidTo and IsCurrent=false) and appends a new current version. In a normal load, `updated` equals the number of new versions of existing records. When a `processing.time` is used again, more versions can be added than this number. |
-| **unchanged** | Records that matched a current target record with the same hash. No new version is created. |
+| **updated** | Records that got a new version of an existing key: the content changed, the key [moved to another partition](#keys-that-move-to-another-partition), or the key had [more than one current row](#more-than-one-current-row) |
+| **unchanged** | Records that matched a current target record and needed no new version |
 | **deleted** | Records automatically soft-deleted because they were missing from the source (via [delete inference](DELETE_INFERENCE.md)). This is a target-side metric and is not included in the source-side identity. |
 
 Source-side identity: **`inserted + updated + unchanged = recordsInSlice`**
@@ -427,7 +492,7 @@ processing.Process()
 
 The library does not validate temporal succession. Providing an earlier `processing.time` than previously processed data can result in inconsistent `ValidFrom/ValidTo` ranges in Historic mode.
 
-Using the same `processing.time` again in Historic mode can leave more than one current row for a key. With `delete_missing` on, a warning is logged when a load seems to have done this. It may not catch every case, and without `delete_missing` there is no such warning.
+Loading the same slice again with the same `processing.time` writes nothing in Historic mode. A different slice with a `processing.time` that was used before can give a version whose `ValidFrom` equals its `ValidTo`.
 
 ## Choosing a Strategy
 
@@ -469,7 +534,11 @@ Using the same `processing.time` again in Historic mode can leave more than one 
 
 ### Duplicate Business Keys
 
-If the source slice contains duplicate business keys, processing fails with `DuplicateBusinesskeyException`. This prevents data quality issues in the silver layer.
+If the source slice contains duplicate business keys, processing fails with `DuplicateBusinesskeyException`. This prevents data quality issues in the silver layer. For a primary key that the source delivers itself, Historic applies the rules under [Delivered Primary Keys](#delivered-primary-keys).
+
+### Concurrent Load
+
+A Historic load that meets changes of another load fails with `ConcurrentLoadException`. It writes nothing and can be run again. See [Loads at the Same Time](#loads-at-the-same-time).
 
 ### Empty Full Load
 
@@ -492,7 +561,7 @@ All strategies detect schema differences between source and target:
 
 Processing continues with the current source schema.
 
-For Merge and Historic, new source columns are added to the table only when Delta schema evolution (`spark.databricks.delta.schema.autoMerge.enabled`) is on. When it is off, Merge leaves a new column out and a Historic load fails. A column that the table has and the slice lacks then makes a Merge or Historic load fail.
+For Merge and Historic, new source columns are added to the table only when Delta schema evolution (`spark.databricks.delta.schema.autoMerge.enabled`) is on. When it is off, Merge and Historic leave a new column out. A column that the table has and the slice lacks then makes a Merge or Historic load fail. See [Columns and Data Types](#columns-and-data-types) for Historic.
 
 ## See Also
 

@@ -61,7 +61,7 @@ Requires significant backporting effort:
 
 1. **Cross-compile to Scala 2.12** — Add `"2.12.17"` to `build.sbt`, fix any 2.13-only syntax.
 2. **Downgrade Spark/Delta API usage from 4.0 to 3.x:**
-   - `DeltaMergeBuilder.execute()` returns `Unit` in Delta 3.x (not `DataFrame`) — rewrite metrics extraction in `Merge.scala:124-127` and `Historic.scala:106`.
+   - `DeltaMergeBuilder.execute()` returns `Unit` in Delta 3.x (not `DataFrame`) — rewrite metrics extraction in `Merge.scala:124-127`.
    - `VARIANT` data type does not exist — replace with `STRING` in `TableAppender.scala:146`.
    - `parse_json()` function does not exist — replace with `from_json()` or store as plain string.
 3. **Verify `whenNotMatchedBySource`** — Available since Delta 2.4, should work on Runtime 1.3's Delta 3.2.

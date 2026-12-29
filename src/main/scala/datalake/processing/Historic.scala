@@ -2,22 +2,37 @@ package datalake.processing
 
 import datalake.metadata._
 import datalake.core.implicits._
-import datalake.log.{DatalakeLogManager, ProcessingSummary}
+import datalake.log.{ DatalakeLogManager, ProcessingSummary }
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{ Column, DataFrame, SparkSession }
 import org.apache.spark.sql.functions._
-import org.apache.spark.sql.types._
-import org.apache.spark.sql.{ DataFrame, Column, SaveMode }
 import org.apache.spark.sql.streaming.StreamingQuery
 
 import io.delta.tables._
 
+/** SCD Type 2. A load on an existing destination classifies the keys of the slice first and then
+  * writes them in one merge.
+  */
 final object Historic extends ProcessStrategy {
+
+  import HistoricClassification._
 
   def Process(
       processing: Processing
+  )(implicit spark: SparkSession): Option[StreamingQuery] =
+    run(processing)
+
+  /** @param beforeMerge
+    *   runs between classifying and merging
+    * @param broadcastRows
+    *   the largest number of rows or keys that is broadcast
+    */
+  private[processing] def run(
+      processing: Processing,
+      beforeMerge: () => Unit = () => (),
+      broadcastRows: Long = BroadcastKeys
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
-    implicit val env:Environment = processing.environment
+    implicit val env: Environment = processing.environment
 
     val isFirstRun = this.isFirstRun(processing.destination)
 
@@ -26,215 +41,192 @@ final object Historic extends ProcessStrategy {
       val (delivered, records) = Full.fullLoad(processing)
       // An empty slice stores no hash, and a delivered one is not ours to mark.
       if (!delivered && records > 0) HashMigration.mark(processing.destination)
-      None
     } else {
       logger.debug("Incremental load (Subsequent Runs)")
-      val silver = processing.destination match {
-        case PathLocation(path) => DeltaTable.forPath(path).toDF.schema
-        case TableLocation(table) => DeltaTable.forName(table).toDF.schema
-      }
+      val silver = open(processing.destination).toDF.schema
       val marker = HashMigration.marker(processing.destination)
+      var keyDelivered = false
       processing.withHashedSource(
         Some(silver),
-        () => HashMigration.checkFormat(processing.destination, marker)
+        () => HashMigration.checkFormat(processing.destination, marker),
+        found => keyDelivered = found
       ) { (source, delivered, partitions) =>
-        val condition = PartitionCondition(partitions, silver)
-        load(processing, source, delivered, marker, condition)
+        load(
+          processing,
+          source,
+          delivered,
+          keyDelivered,
+          marker,
+          partitions,
+          beforeMerge,
+          broadcastRows
+        )
       }
     }
+    None
   }
+
+  private def open(destination: OutputLocation): DeltaTable =
+    destination match {
+      case PathLocation(path)   => DeltaTable.forPath(path)
+      case TableLocation(table) => DeltaTable.forName(table)
+    }
 
   private def load(
       processing: Processing,
       datalake_source: DatalakeSource,
       delivered: Boolean,
+      keyDelivered: Boolean,
       marker: Option[String],
-      partitionFilterColumn: Option[Column]
-  )(implicit spark: SparkSession): Option[StreamingQuery] = {
+      partitions: Seq[PartitionValues],
+      beforeMerge: () => Unit,
+      broadcastRows: Long
+  )(implicit spark: SparkSession): Unit = {
     implicit val env: Environment = processing.environment
 
     val source: DataFrame = datalake_source.source_df
     val recordCount = source.count()
 
-    if (marker.isEmpty && !delivered && recordCount > 0) HashMigration.convert(processing)
+    def report(inserted: Long, updated: Long, deleted: Long): Unit =
+      DatalakeLogManager.logSummary(
+        logger,
+        ProcessingSummary(
+          recordsInSlice = recordCount,
+          inserted = inserted,
+          updated = updated,
+          deleted = deleted,
+          unchanged = recordCount - inserted - updated,
+          durationMs = System.currentTimeMillis() - processing.startTimeMs,
+          entityId = Some(processing.entity_id.toString)
+        )
+      )
 
+    val silver = open(processing.destination).toDF.schema
+    val evolves = spark.conf
+      .get("spark.databricks.delta.schema.autoMerge.enabled", "false")
+      .toBoolean
+    val schemaChanges = source.datalakeSchemaCompare(silver)
+    if (schemaChanges.nonEmpty) {
+      logger.warn("Schema changes detected during Historic processing:")
+      schemaChanges.foreach(change => logger.warn(s"  ${change.toString}"))
+    }
+    // Before anything is written, the hash conversion included.
+    if (!evolves) HistoricSource.requireColumns(source.schema, silver, processing.destination)
+
+    // An empty slice has no keys, and no watermark that a delete window could end at.
+    if (recordCount == 0) {
+      report(0, 0, 0)
+      return
+    }
+
+    if (marker.isEmpty && !delivered) HashMigration.convert(processing)
+
+    val pk = processing.primaryKeyColumnName
     val hash = s"${env.SystemFieldPrefix}SourceHash"
-    val stored = col(s"target.`$hash`")
-    val calculated = col(s"source.`$hash`")
-    // Delta evaluates the condition for rows the slice does not match too, and closed versions
-    // keep the hash they were stored with. The merge condition already matches current rows only,
-    // IsCurrent is repeated so that a change there can never let a closed version stop the merge.
-    val closes =
-      if (delivered) !(stored <=> calculated)
-      else
-        HashMigration.changed(
-          stored,
-          calculated,
-          coalesce(col(s"target.`${env.SystemFieldPrefix}IsCurrent`"), lit(false)) &&
-            col(s"source.`${processing.primaryKeyColumnName}`").isNotNull
-        )
-
-    // Closes changed versions and inserts new keys. Built from scratch for every attempt. Execute
-    // it before computing new version rows, so the target reflects closed records.
-    // Also returns whether this attempt infers deletes.
-    def merge(): (DeltaTable, DataFrame, Boolean) = {
-      val deltaTable = processing.destination match {
-        case PathLocation(path) => DeltaTable.forPath(path)
-        case TableLocation(table) => DeltaTable.forName(table)
-      }
-      // Build the watermark window condition to scope delete detection
-      val watermarkCondition = watermarkWindowCondition(
-        processing,
-        datalake_source.current_watermark_values,
-        datalake_source.watermark_values,
-        deltaTable.toDF
-      )
-
-      // inferDeletesFromMissing for SCD Type 2: Mark current records as deleted if missing from source
-      // Similar to Merge strategy, but only operates on current versions (IsCurrent=true)
-      // When a record is marked deleted, both deleted=true AND IsCurrent=false are set,
-      // which prevents it from being updated again on subsequent runs
-      val deleteCondition =
-        if (processing.inferDeletesFromMissing) {
-          watermarkCondition.map { wmCondition =>
-            // IsCurrent=true ensures we only operate on current versions, not historical records
-            // This also excludes already-deleted records since they have IsCurrent=false
-            val isCurrentFilter = col(s"target.${env.SystemFieldPrefix}IsCurrent") === lit(true)
-            val withPartition = partitionFilterColumn.map(wmCondition && _).getOrElse(wmCondition)
-            withPartition && isCurrentFilter
-          }
-        } else None
-    
-      // Check for schema changes
-      val schemaChanges = source.datalakeSchemaCompare(deltaTable.toDF.schema)
-      if (schemaChanges.nonEmpty) {
-        logger.warn(s"Schema changes detected during Historic processing:")
-        schemaChanges.foreach(change => logger.warn(s"  ${change.toString}"))
+    // Keys are compared in the type of the destination, a delivered key can have another one. It
+    // is written as delivered, so that a value that does not fit still fails: try_cast makes it
+    // null here, which matches no row, where a cast could cut it to the key of another row.
+    val keyValue: Column =
+      silver.find(_.name.equalsIgnoreCase(pk)).map(_.dataType) match {
+        case Some(stored) if stored != source.schema(pk).dataType =>
+          col(quoted(pk)).try_cast(stored)
+        case _ => col(quoted(pk))
       }
 
-      logger.debug("Starting Historic Merge operation")
-
-      // merge operation for SCD Type 2
-      val currentOfKey = expr(
-        s"target.${processing.primaryKeyColumnName} = source.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = true"
-      )
-      val mergeBuilder = deltaTable.as("target")
-        .merge(
-          source.as("source"),
-          partitionFilterColumn.fold(currentOfKey)(currentOfKey && _)
+    // The watermark window of the slice, in which keys that it does not have are deleted.
+    val window: Option[Column] =
+      if (processing.inferDeletesFromMissing)
+        watermarkWindowCondition(
+          processing,
+          datalake_source.current_watermark_values,
+          datalake_source.watermark_values,
+          open(processing.destination).toDF
         )
-        .whenMatched(closes)
-        .updateExpr(
-          Map(
-            s"${env.SystemFieldPrefix}ValidTo" -> s"cast('${processing.processingTime}' as timestamp)",
-            s"${env.SystemFieldPrefix}IsCurrent" -> "false"
-          )
-        )
-        .whenNotMatched() // Insert actual new records (new PrimaryKey)
-        .insertAll()
+      else None
+    val inSlice = PartitionCondition(partitions, silver)
+    val isCurrent = col(s"target.${quoted(env.SystemFieldPrefix + "IsCurrent")}") === lit(true)
 
-      val mergeWithDeletes = deleteCondition match {
-        case Some(cond) =>
-          mergeBuilder.whenNotMatchedBySource(cond).update(
-            Map(
-              s"${env.SystemFieldPrefix}deleted" -> lit(true),
-              s"${env.SystemFieldPrefix}IsCurrent" -> lit(false),
-              s"${env.SystemFieldPrefix}ValidTo" -> to_timestamp(lit(processing.processingTime)),
-              s"${env.SystemFieldPrefix}lastSeen" -> to_timestamp(lit(processing.processingTime))
-            )
-          )
-        case None => mergeBuilder
-      }
-
-      (deltaTable, mergeWithDeletes.execute(), deleteCondition.isDefined)
+    // Also returns the table that was read.
+    def classified(): (DeltaTable, Classification) = {
+      val table = open(processing.destination)
+      val current = table.toDF.as("target").where(inSlice.fold(isCurrent)(isCurrent && _))
+      val differs =
+        if (delivered) !(col(StoredHash) <=> col(SliceHash))
+        else HashMigration.changed(col(StoredHash), col(SliceHash), col(Key).isNotNull)
+      val sliceKeys = source.select(keyValue.as(Key), col(quoted(hash)).as(SliceHash))
+      (table, classify(sliceKeys, recordCount, current, pk, hash, window, differs, broadcastRows))
     }
 
-    val (deltaTable, mergeMetrics, infersDeletes) =
-      if (delivered) merge()
-      else HashMigration.convertingOnStop(processing)(() => merge())
+    val (table, inPartitions) =
+      if (delivered) classified()
+      else HashMigration.convertingOnStop(processing)(() => classified())
 
-    // Insert new versions for updated records
-    val updatedRecords = source.as("source")
-      .join(
-        deltaTable.toDF.as("target"),
-        expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName} AND target.${env.SystemFieldPrefix}IsCurrent = false AND target.${env.SystemFieldPrefix}ValidTo = cast('${processing.processingTime}' as timestamp)")
-      )
-      .select("source.*")
-      // Also without a count: a join that runs inside the write makes the append read the table,
-      // so that it is no blind append and can conflict with other writers.
-      .cache()
+    // A key can only have rows elsewhere when its partition can change while the key stays.
+    val businessKeys = processing.getEntity.Columns("businesskey").map(_.Name)
+    val canMove = partitions.nonEmpty && (keyDelivered ||
+      !partitions.forall(p => businessKeys.exists(_.equalsIgnoreCase(p.column))))
 
-    // Inferred deletes are updates to Delta too, only then the new versions need their own count.
-    val newVersionCount =
-      try {
-        val count = if (infersDeletes) Some(updatedRecords.count()) else None
+    val classification = inSlice match {
+      case Some(here) if canMove && inPartitions.counts.keys(New) > 0 =>
+        val elsewhere =
+          table.toDF.as("target").where(isCurrent && not(coalesce(here, lit(false))))
+        findMoved(inPartitions, elsewhere, pk, partitions.map(_.column), broadcastRows)
+      case _ => inPartitions
+    }
 
-        val updatewriter = updatedRecords.write
-          .format("delta")
-          .mode("append")
+    try {
+      val tally = classification.counts
 
-        processing.destination match {
-          case PathLocation(path) =>
-            updatewriter.save(path)
-          case TableLocation(table) =>
-            updatewriter.saveAsTable(table)
+      // A key that the destination holds once can only be given one new version.
+      if (tally.repeatedKeys > 0)
+        throw DuplicateBusinesskeyException(
+          s"The slice holds more than one row for ${tally.repeatedKeys} key(s) that " +
+            s"${processing.destination} has already, can't continue. Nothing was written."
+        )
+
+      val repaired = tally.keys(Repair, MovedRepair)
+      if (repaired > 0)
+        logger.warn(
+          s"$repaired keys had more than one current row in ${processing.destination}. All of " +
+            "them are closed and one new version is added."
+        )
+
+      val toWrite = tally.keys(New, Changed, Repair, Moved, MovedRepair)
+      if (toWrite > 0 || tally.deleted > 0) {
+        val staged = HistoricSource(
+          source,
+          silver,
+          classification,
+          keyValue,
+          hash,
+          evolves,
+          window.isDefined,
+          broadcastRows
+        )
+        val moved = classification.moved
+        val withMoved = partitions.map { p =>
+          moved.find(_.column == p.column).fold(p)(p.plus)
         }
-        count
-      } finally {
-        updatedRecords.unpersist()
-      }
+        beforeMerge()
+        HistoricMerge(
+          table,
+          staged,
+          processing.destination,
+          pk,
+          env.SystemFieldPrefix,
+          processing.processingTime,
+          PartitionCondition(withMoved, silver),
+          inSlice,
+          moved.nonEmpty,
+          window.map(w => (Seq(w, isCurrent) ++ inSlice).reduce(_ && _))
+        )
+      } else logger.info("Nothing to change, no commit")
 
-    // Read after the append: nothing may fail between closing versions and adding the new ones.
-    val metricsRow = mergeMetrics.first()
-    val closed = metricsRow.getAs[Long]("num_updated_rows")
-
-    newVersionCount.filter(_ > closed).foreach { appended =>
-      logger.warn(
-        s"Appended $appended new versions while only $closed versions were closed. " +
-          s"${processing.destination} now probably holds more than one current row for some " +
-          "keys, which happens when a processing time is used again. Check the table."
+      report(
+        tally.sliceRows(New),
+        tally.sliceRows(Changed, Repair, Moved, MovedRepair),
+        tally.deleted
       )
-    }
-
-    val summary = summarize(
-      recordCount,
-      metricsRow.getAs[Long]("num_inserted_rows"),
-      closed,
-      newVersionCount
-    ).copy(
-      durationMs = System.currentTimeMillis() - processing.startTimeMs,
-      entityId = Some(processing.entity_id.toString)
-    )
-    DatalakeLogManager.logSummary(logger, summary)
-    None
-  }
-
-  /** The counts of a load, from the merge metrics and, when deletes are inferred, the number of new
-    * versions. They never go below zero and `inserted + updated + unchanged` is `records`.
-    *
-    * The bounds act when a processing time is used again (the new versions then include ones an
-    * earlier run closed), when the destination already holds duplicate current rows (one row of
-    * the slice closes several), and when stage retries inflate the metrics of Delta.
-    *
-    * @param closed      rows the merge updated: closed versions and inferred deletes
-    * @param newVersions appended versions, only counted when deletes are inferred
-    */
-  private[processing] def summarize(
-      records: Long,
-      inserted: Long,
-      closed: Long,
-      newVersions: Option[Long]
-  ): ProcessingSummary = {
-    val added = math.max(0L, math.min(inserted, records))
-    val updated =
-      math.max(0L, math.min(newVersions.getOrElse(closed), math.min(closed, records - added)))
-
-    ProcessingSummary(
-      recordsInSlice = records,
-      inserted = added,
-      updated = updated,
-      deleted = if (newVersions.isDefined) math.max(0L, closed - updated) else 0L,
-      unchanged = records - added - updated
-    )
+    } finally classification.release()
   }
 }

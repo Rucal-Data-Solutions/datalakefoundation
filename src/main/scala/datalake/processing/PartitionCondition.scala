@@ -9,7 +9,15 @@ import org.apache.spark.sql.types.StructType
   * @param values    the values in the types of the slice, without nulls
   * @param holdsNull whether a row of the slice is stored in the null partition
   */
-private[processing] case class PartitionValues(column: String, values: Seq[Any], holdsNull: Boolean)
+private[processing] case class PartitionValues(
+    column: String,
+    values: Seq[Any],
+    holdsNull: Boolean
+) {
+
+  def plus(other: PartitionValues): PartitionValues =
+    copy(values = (values ++ other.values).distinct, holdsNull = holdsNull || other.holdsNull)
+}
 
 private[processing] object PartitionCondition {
 
