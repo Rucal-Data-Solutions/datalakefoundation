@@ -37,11 +37,17 @@ final object Merge extends ProcessStrategy {
         case PathLocation(path) => DeltaTable.forPath(path).toDF.schema
         case TableLocation(table) => DeltaTable.forName(table).toDF.schema
       }
-      processing.withHashedSource(Some(silver))((source, _) => load(processing, source))
+      processing.withHashedSource(Some(silver))((source, _, partitions) =>
+        load(processing, source, PartitionCondition(partitions, silver))
+      )
     }
   }
 
-  private def load(processing: Processing, datalake_source: DatalakeSource)(implicit
+  private def load(
+      processing: Processing,
+      datalake_source: DatalakeSource,
+      partitionFilterColumn: Option[Column]
+  )(implicit
       spark: SparkSession
   ): Option[StreamingQuery] = {
     implicit val env: Environment = processing.environment
@@ -50,18 +56,11 @@ final object Merge extends ProcessStrategy {
     val recordCount = source.count()
     
 
-    val partition_values: Array[String] = datalake_source.partition_columns match {
-      case Some(part) => part.toArray.map(c => s"target.${c._1} IN(${c._2.toString()})")
-      case None => Array.empty[String]
-    }
-
     def destinationTable(): DeltaTable = processing.destination match {
       case PathLocation(path) => DeltaTable.forPath(path)
       case TableLocation(table) => DeltaTable.forName(table)
     }
     val deltaTable = destinationTable()
-    val explicit_partFilter = partition_values.mkString(" AND ")
-    val partitionFilterColumn = if (partition_values.nonEmpty) Some(expr(explicit_partFilter)) else None
     // Build the watermark window condition to scope delete detection
     // This creates a filter like: target.watermark_col >= previousValue AND target.watermark_col <= currentValue
     val watermarkCondition = watermarkWindowCondition(
@@ -156,12 +155,13 @@ final object Merge extends ProcessStrategy {
       else "false"
     // A matched row that no clause takes is not written: unchanged rows, and deletes of rows
     // that are deleted already.
+    val sameKey =
+      expr(s"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName}")
     val mergeBuilder = deltaTable
       .as("target")
       .merge(
         source.as("source"),
-          f"source.${processing.primaryKeyColumnName} = target.${processing.primaryKeyColumnName}" +
-          (if (partition_values.nonEmpty) s" AND $explicit_partFilter" else "")
+        partitionFilterColumn.fold(sameKey)(sameKey && _)
       )
       .whenMatched(s"$sourceDeleted AND NOT ($targetDeleted)")
       .update(Map(s"${env.SystemFieldPrefix}deleted" -> lit(true), s"${env.SystemFieldPrefix}lastSeen" -> col(s"source.${env.SystemFieldPrefix}lastSeen")))

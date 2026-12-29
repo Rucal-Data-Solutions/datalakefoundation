@@ -84,6 +84,14 @@ If the entity has partition columns, only records in partitions present in the s
 target.Region IN ('EMEA', 'APAC')  -- Partitions found in source
 ```
 
+Records with an empty partition value are only considered when the slice also holds records with an empty partition value:
+
+```sql
+(target.Region IN ('EMEA', 'APAC') OR target.Region IS NULL)
+```
+
+With several partition columns, a record has to pass this filter for each column. See [Partition filters](PROCESSING_STRATEGIES.md#partition-filters).
+
 ### Not Already Deleted
 
 Avoids repeatedly updating already-deleted records.

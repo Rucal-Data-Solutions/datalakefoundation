@@ -122,7 +122,7 @@ Multiple columns can be business keys - they are combined to form a composite ke
 
 Columns marked as `partition` are used as Delta Lake partition columns. This affects:
 - How data is physically organized on storage
-- Partition pruning during merge operations
+- Partition pruning during merge operations, rows with an empty partition value included (see [Partition filters](../processing/PROCESSING_STRATEGIES.md#partition-filters))
 - What a full load replaces: only the partitions present in the slice (see [Partition Handling](../processing/PROCESSING_STRATEGIES.md#partition-handling))
 
 ```json
