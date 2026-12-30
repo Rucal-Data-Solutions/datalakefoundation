@@ -1,6 +1,6 @@
 # Processing Strategies
 
-Datalake Foundation provides four processing strategies for moving data from bronze to silver layer. This document explains each strategy, when to use it, and how it behaves.
+Datalake Foundation provides three processing strategies for moving data from bronze to silver layer. This document explains each strategy, when to use it, and how it behaves.
 
 ## Overview
 
@@ -9,7 +9,8 @@ Datalake Foundation provides four processing strategies for moving data from bro
 | **Full** | Initial loads, complete refreshes | Overwrites the silver table, or only the partitions present in the slice when partitioned |
 | **Merge** | Incremental delta processing | Upserts based on primary key and source hash |
 | **Historic** | SCD Type 2 tracking | Maintains version history with temporal columns |
-| **Stream** | Continuous micro-batch ingestion | Structured Streaming with pluggable write strategies |
+
+> **Streaming:** continuous ingestion with Spark Structured Streaming is an enterprise feature that is installed separately and is not part of this library. Contact Rucal Data Solutions at support@rucal.nl if you need it.
 
 ## Common Processing Pipeline
 
@@ -27,8 +28,6 @@ All strategies share a common transformation pipeline before writing:
 10. **Normalize column names** - Standardize naming format
 11. **Compute source hash** - A hash over the content of each row, in the data types of the Silver table, see [Change Detection](#change-detection)
 12. **Cache DataFrame** - Cache the result for reuse during processing
-
-> **Note:** For streaming processing, step 12 (Cache DataFrame) is automatically skipped because micro-batch DataFrames are short-lived.
 
 ## Change Detection
 
@@ -469,49 +468,6 @@ WHERE customer_id = 123
 ORDER BY dlf_ValidFrom
 ```
 
-## Stream Strategy
-
-Continuous ingestion using Spark Structured Streaming with a pluggable write strategy applied per micro-batch.
-
-### Configuration
-
-```json
-{
-  "id": 5,
-  "name": "event_stream",
-  "processtype": "stream",
-  "settings": {
-    "stream_source": "kafka",
-    "stream_write_strategy": "merge",
-    "stream_trigger": "processingTime",
-    "stream_trigger_interval": "30 seconds",
-    "stream_path": null,
-    "checkpoint_location": "/mnt/checkpoints/event_stream",
-    "kafka.bootstrap.servers": "broker:9092",
-    "kafka.subscribe": "events"
-  }
-}
-```
-
-### Behavior
-
-- Reads from a streaming source (file-based, Kafka, Kinesis, or rate)
-- Applies the same transformation pipeline per micro-batch (caching automatically skipped)
-- First micro-batch always writes using full/append mode
-- Subsequent batches use the configured write strategy (`full`, `merge`, or `historic`)
-- Returns a streaming query handle for lifecycle management
-
-### When to Use
-
-- Continuous ingestion from message queues (Kafka, Kinesis)
-- Near-real-time processing of file drops
-- Low-latency data pipelines
-
-### Metrics
-
-- `ProcessingSummary` emitted per micro-batch with `recordsInSlice`, `inserted`, `durationMs`
-- Empty batches are skipped with a debug log
-
 ## Processing Time Override
 
 All strategies accept an optional processing time parameter. This controls the timestamp used for temporal columns.
@@ -540,8 +496,8 @@ Loading the same slice again with the same `processing.time` writes nothing in H
 
 ```
                     ┌─────────────────────────────┐
-                    │   Is data arriving as a      │
-                    │   continuous stream?          │
+                    │   Do you need version       │
+                    │   history (SCD Type 2)?     │
                     └─────────────┬───────────────┘
                                   │
                     ┌─────────────┴───────────────┐
@@ -549,27 +505,17 @@ Loading the same slice again with the same `processing.time` writes nothing in H
                    Yes                           No
                     │                             │
                     ▼                             ▼
-                 Stream           ┌─────────────────────────────┐
-                                  │   Do you need version       │
-                                  │   history (SCD Type 2)?     │
-                                  └─────────────┬───────────────┘
-                                                │
-                                  ┌─────────────┴───────────────┐
-                                  ▼                             ▼
-                                 Yes                           No
-                                  │                             │
-                                  ▼                             ▼
-                             Historic              ┌────────────────────────┐
-                                                   │  Is data incrementally │
-                                                   │  changing?             │
-                                                   └───────────┬────────────┘
-                                                               │
-                                              ┌────────────────┴────────────┐
-                                              ▼                             ▼
-                                             Yes                           No
-                                              │                             │
-                                              ▼                             ▼
-                                           Merge                          Full
+               Historic              ┌────────────────────────┐
+                                     │  Is data incrementally │
+                                     │  changing?             │
+                                     └───────────┬────────────┘
+                                                 │
+                                ┌────────────────┴────────────┐
+                                ▼                             ▼
+                               Yes                           No
+                                │                             │
+                                ▼                             ▼
+                             Merge                          Full
 ```
 
 ## Error Handling
@@ -614,4 +560,3 @@ For Merge and Historic, new source columns are added to the table only when Delt
 - [Entity Configuration](../configuration/ENTITY_CONFIGURATION.md)
 - [Watermarks](WATERMARKS.md)
 - [Delete Inference](DELETE_INFERENCE.md)
-- [Streaming Processing](STREAMING.md)
