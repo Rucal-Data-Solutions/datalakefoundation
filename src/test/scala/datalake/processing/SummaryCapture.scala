@@ -15,6 +15,14 @@ trait SummaryCapture {
     */
   protected def logged(strategy: ProcessStrategy)(
       body: => Unit
+  ): (Seq[Map[String, Long]], Seq[String]) = captured(strategy, Level.WARN)(body)
+
+  /** The info messages of the strategy. */
+  protected def messages(strategy: ProcessStrategy)(body: => Unit): Seq[String] =
+    captured(strategy, Level.INFO)(body)._2
+
+  private def captured(strategy: ProcessStrategy, level: Level)(
+      body: => Unit
   ): (Seq[Map[String, Long]], Seq[String]) = {
     val data     = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val warnings = new java.util.concurrent.ConcurrentLinkedQueue[String]()
@@ -23,7 +31,7 @@ trait SummaryCapture {
         override def append(event: LogEvent): Unit = {
           if (event.getContextData.getValue[String]("data_type") == "ProcessingSummary")
             data.add(event.getContextData.getValue[String]("data"))
-          if (event.getLevel == Level.WARN)
+          if (event.getLevel == level)
             warnings.add(event.getMessage.getFormattedMessage)
           ()
         }

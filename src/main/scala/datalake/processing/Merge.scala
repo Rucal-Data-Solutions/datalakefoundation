@@ -29,10 +29,13 @@ final object Merge extends ProcessStrategy {
 
   /** @param broadcastRows
     *   the largest number of rows or keys that is broadcast
+    * @param collectedKeys
+    *   the largest number of unknown keys that is looked up elsewhere in one pass
     */
   private[processing] def run(
       processing: Processing,
-      broadcastRows: Long = HistoricClassification.BroadcastKeys
+      broadcastRows: Long = HistoricClassification.BroadcastKeys,
+      collectedKeys: Long = MovedKeys.CollectedKeys
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env:Environment = processing.environment
 
@@ -52,7 +55,16 @@ final object Merge extends ProcessStrategy {
       var keyDelivered = false
       processing.withHashedSource(Some(silver), deliveredKey = found => keyDelivered = found) {
         (source, _, partitions) =>
-          load(processing, source, partitions, silver, moveKeys, keyDelivered, broadcastRows)
+          load(
+            processing,
+            source,
+            partitions,
+            silver,
+            moveKeys,
+            keyDelivered,
+            broadcastRows,
+            collectedKeys
+          )
       }
     }
   }
@@ -68,7 +80,8 @@ final object Merge extends ProcessStrategy {
       silver: StructType,
       moveKeys: Boolean,
       keyDelivered: Boolean,
-      broadcastRows: Long
+      broadcastRows: Long,
+      collectedKeys: Long
   )(implicit
       spark: SparkSession
   ): Option[StreamingQuery] = {
@@ -92,6 +105,7 @@ final object Merge extends ProcessStrategy {
       .filter(_ => moveKeys)
       .filter(_ => MovedKeys.canMove(partitions, businessKeys, keyDelivered))
       .flatMap { here =>
+        val started = System.nanoTime()
         MovedKeys.find(
           source.select(col(HistoricClassification.quoted(processing.primaryKeyColumnName))),
           recordCount,
@@ -100,13 +114,23 @@ final object Merge extends ProcessStrategy {
           partitions,
           here,
           sameKey,
-          broadcastRows
+          broadcastRows,
+          moving =>
+            logger.info(
+              "Checked for keys outside the partitions of the slice in " +
+                s"${(System.nanoTime() - started) / 1000000} ms, $moving key(s) move."
+            ),
+          collectedKeys
         )
       }
     // Moving such a key would overwrite every one of its rows with the same content.
     moved.filter(_.repeated > 0).foreach { m =>
+      // A search that stopped early does not know how many keys there are.
+      val keys =
+        if (m.counted) s"${m.repeated} key(s) of the slice have"
+        else "At least one key of the slice has"
       throw RepeatedKeyException(
-        s"${m.repeated} key(s) of the slice have no row in the partitions of the slice and " +
+        s"$keys no row in the partitions of the slice and " +
           s"more than one row outside them in ${processing.destination}. Nothing was written. " +
           "Remove the extra rows, or set \"move_keys\" to false in the settings of the entity " +
           "to keep a row per partition."
@@ -126,7 +150,16 @@ final object Merge extends ProcessStrategy {
           yield all && (coalesce(here, lit(false)) || !isOneOf(m.kept)(own))
       case None => reach
     }
-    val matching = inReach.fold(sameKey)(sameKey && _)
+    val rowIdentity = PartitionIdentity(
+      moveKeys,
+      partitions,
+      businessKeys,
+      keyDelivered,
+      silver,
+      s"${env.SystemFieldPrefix}deleted"
+    )
+    val matching =
+      (inReach.toSeq ++ rowIdentity.matches("source", "target")).foldLeft(sameKey)(_ && _)
     // Build the watermark window condition to scope delete detection
     // This creates a filter like: target.watermark_col >= previousValue AND target.watermark_col <= currentValue
     val watermarkCondition = watermarkWindowCondition(
@@ -171,6 +204,7 @@ final object Merge extends ProcessStrategy {
 
     // Count soft deletes from source alone (no join needed)
     val softDeletes = source.filter(col(s"${env.SystemFieldPrefix}deleted") === true).count()
+    rowIdentity.unreachableDeletes(partitions, softDeletes).foreach(logger.warn(_))
 
     // A destination without the deleted column gets it from the merge, with schema evolution on.
     def hasDeletedColumn(table: DataFrame): Boolean =

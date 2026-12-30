@@ -208,7 +208,7 @@ Incremental processing using Delta Lake MERGE operations. Handles inserts, updat
 1. **First run**: Falls back to Full strategy (no existing table to merge into). An empty slice creates an empty table
 2. **Subsequent runs**:
    - An empty slice changes nothing in the destination. `allow_empty_full_load` has no effect on Merge
-   - Matches records by primary key
+   - Matches records by primary key, and also by partition when [`move_keys`](#the-move_keys-setting) is `false`
    - Applies [partition filters](#partition-filters) to limit merge scope
    - Executes merge with these rules:
 
@@ -223,7 +223,7 @@ Incremental processing using Delta Lake MERGE operations. Handles inserts, updat
 
 In these rules an empty (null) `deleted` flag in the target counts as not deleted. [Delete inference](DELETE_INFERENCE.md) only marks rows where the flag is false, so it skips rows with an empty flag.
 
-`{prefix}lastSeen` is the time a row was last written, not the time it was last delivered. A record that only says which row to delete needs no other content than the key: the other columns of the row are kept. This also holds for an entity with `partition` columns. They can be left empty, unless they are part of a key that the library builds from the `businesskey` columns, or [`move_keys`](#the-move_keys-setting) is `false`.
+`{prefix}lastSeen` is the time a row was last written, not the time it was last delivered. A record that only says which row to delete needs no other content than the key: the other columns of the row are kept. This also holds for an entity with `partition` columns. They can be left empty, unless they are part of a key that the library builds from the `businesskey` columns. With [`move_keys`](#the-move_keys-setting) set to `false`, fill them: see [Delete records and partitions](#delete-records-and-partitions).
 
 Unchanged rows do not appear in Change Data Feed. Without deletion vectors, Delta may still rewrite files that hold matched rows, unchanged ones included, so the gain in load time varies.
 
@@ -231,49 +231,87 @@ Unchanged rows do not appear in Change Data Feed. Without deletion vectors, Delt
 
 ### Moved Keys in Merge
 
-When a key arrives in another partition than the one that stores its row, the row is updated and moves to the new partition. A delete record moves nothing: it marks the row where it is.
+This section describes Merge with [`move_keys`](#the-move_keys-setting) on, which is the default. When a key arrives in another partition than the one that stores its row, the row is updated and moves to the new partition. A delete record moves nothing: it marks the row where it is.
 
 This applies when the partition of a key can change while the key stays the same: the source delivers the primary key, or at least one partition column is not a `businesskey`. Otherwise another partition value gives another primary key, which is a new record.
 
-> **Warning:** With `move_keys` on, Merge does not keep a row per partition for the same key. For a table with a row per load date or snapshot date, set [`move_keys`](#the-move_keys-setting) to `false`, or make that column a `businesskey`, which is the cleaner choice for a new table. When the source delivers the primary key, the key itself has to differ per partition. The stop for keys with several rows does not protect a key with exactly one earlier row: that row moves.
+> **Warning:** With `move_keys` on, Merge does not keep a row per partition for the same key. For a table with a row per load date or snapshot date, or with administrations that use the same numbers for different records, set [`move_keys`](#the-move_keys-setting) to `false`, or make that column a `businesskey`, which is the cleaner choice for a new table. When the source delivers the primary key, the key itself has to differ per partition. The stop for keys with several rows does not protect a key with exactly one earlier row: that row moves.
 
 - A moved row is updated also when a delivered `SourceHash` is the same.
 - A key that has a row in a partition of the slice keeps its rows in other partitions as they are. A warning is logged when a load comes across such a row, which not every load does.
-- When a key has no row in the partitions of the slice and more than one row outside them, the load stops with `RepeatedKeyException` and nothing is written. Rows marked as deleted count too, and a delete record for such a key stops the load as well. Remove the outdated rows, or set `move_keys` to `false`.
+- When a key has no row in the partitions of the slice and more than one row outside them, the load stops with `RepeatedKeyException` and nothing is written. The message gives the number of keys, or says `At least one key of the slice`. Rows marked as deleted count too, and a delete record for such a key stops the load as well. Remove the outdated rows, or set `move_keys` to `false`.
 - When a delivered primary key occurs more than once in the slice and its row is in another partition, the load fails and nothing is written.
 - [Delete inference](DELETE_INFERENCE.md#partition-filter) still only checks the partitions of the slice.
 - Two loads at the same time that move or add the same key in different partitions can leave two rows.
 
 **Load time:** when the slice holds keys that its partitions do not have, such as new keys, the load also reads the key column of the other partitions. Moved rows cause files in their old partitions to be rewritten, so many moves out of many partitions make a load clearly slower.
 
-#### The `move_keys` setting
+### The `move_keys` setting
 
-`move_keys` is a boolean, default `true`, set on the entity or the connection. The entity value wins. It only applies to Merge.
+`move_keys` decides what Merge and Historic do with a key that arrives in another partition. It is a boolean, default `true`, set on the entity or the connection. The entity value wins. A value other than `true` or `false` makes every Merge and Historic load of the entity fail before anything is written. Full ignores the setting.
+
+A partition divides the table, for example per year or per administration. It does not have to be part of the `businesskey`. The setting matters when the partition of a key can change while the key stays the same: the source delivers the primary key, or at least one partition column is not a `businesskey`. Otherwise both values give the same result.
+
+| Value | What a row is | A key arrives in another partition | Use it when |
+|-------|---------------|------------------------------------|-------------|
+| `true` (default) | The key | Its row moves along. Merge updates the row, Historic closes the current version and adds a new one | A key is one record in the whole table |
+| `false` | The key plus the values of all partition columns | It gets a row of its own there. The row in the other partition stays as it is | The same number in another administration is another record, administrations are loaded into one table at the same time, or the table keeps a row per load date |
+
+> **Warning:** When two administrations use the same number for different records, and the administration is not a `businesskey`, the default takes rows away. A number that has no row yet in its own administration then takes the row of the other one: Merge overwrites it, Historic closes it. When there is one such row, the load succeeds without a warning. Set `move_keys` to `false` before you load the second administration, or make the administration a `businesskey`, which is the cleaner choice for a new table.
+
+Example: customer numbers that are only unique within an administration.
 
 ```json
 {
   "id": 2,
-  "name": "daily_snapshot",
-  "processtype": "merge",
+  "name": "customer",
+  "processtype": "historic",
+  "columns": [
+    {"name": "customer_id", "fieldroles": ["businesskey"]},
+    {"name": "administration", "fieldroles": ["partition"]}
+  ],
   "settings": {
     "move_keys": false
   }
 }
 ```
 
-With `false`, Merge only looks in the partitions of the slice:
+An empty partition value (null, or an empty string) is a partition of its own, with both values of the setting.
 
-- A key that arrives in another partition gets a second row.
-- A delete record with an empty partition column does not find a row in another partition.
-- The other partitions are not read to find keys. On a large table where keys never move, this saves load time.
+With `true`, a load that looks for keys outside its partitions logs how long that took and how many keys move: `Checked for keys outside the partitions of the slice in <ms> ms, <n> key(s) move.` When you do not expect keys to move, a number above 0 is a reason to check the setting.
 
-When one slice holds several partitions, a key that arrives in one of them can still move out of another one. For a table that keeps a row per day, load each day in its own slice.
+#### Rows per partition
 
-A value other than `true` or `false` makes every Merge load of the entity fail.
+With `false`:
+
+- A load only changes the row of a key in the partition that the key arrives in. This also holds when the slice has several partitions.
+- When a key really changes partition, its old row stays. Remove it with a [delete record](#delete-records-and-partitions) or with [delete inference](DELETE_INFERENCE.md), which only checks the partitions of the slice.
+- A primary key that the library builds from the `businesskey` columns can occur only once in a slice, also across partitions. Otherwise the load fails with `DuplicateBusinesskeyException`. Load administrations with overlapping numbers in separate slices, and do the same for a table with a row per load date.
+- A primary key that the source delivers can occur in several partitions of one slice. The load fails when two records of the slice apply to the same stored row.
+- In the metrics, a key that is new to its partition counts as `inserted`.
+- The load does not search the other partitions for keys. On a large table where keys never move, this saves load time.
+
+Changing the setting to `false` does not bring back rows that already moved. To add them again, load a slice with all records of the partition that lost them.
+
+#### Delete records and partitions
+
+With `false`, give delete records the values of the partition columns. Then only the row in that partition is deleted. When a delete record leaves a partition column empty:
+
+- That column matches every value, within the [partitions of the slice](#partition-filters). The partition columns that are filled have to be equal.
+- Merge marks every row that it matches as deleted, in its own partition. Historic closes them and adds one deleted version, which keeps the empty partition value of the delete record. When the key comes back, that deleted version stays current next to the new row.
+- When it matches several rows with Historic, that deleted version included, the log warns that a key had more than one current row. That is not an error here.
+- When all records of the slice leave the column empty, for example a slice with only delete records, only the empty partition is searched. Existing rows in other partitions are not deleted, and the load logs a warning. Historic does add a deleted row in the empty partition.
+
+#### Loading partitions at the same time
+
+With `false`, loads of different partitions can write to the same table at the same time. There are two exceptions:
+
+- Loads with `delete_missing` can conflict and fail with Delta's `ConcurrentAppendException`. Run them one after the other, or run the failed load again.
+- The first Historic load on a table of a version before 1.8.0 [converts the source hash](#tables-written-by-earlier-versions) and reads the whole table for it. Do not run other loads on the table meanwhile.
 
 ### Partition filters
 
-For an entity with `partition` columns, Merge and Historic look for matching rows in the partitions that the slice holds. For a key that can move, both also look in the other partitions (Merge only with [`move_keys`](#the-move_keys-setting) on): see [Merge](#moved-keys-in-merge) and [Historic](#keys-that-move-to-another-partition).
+For an entity with `partition` columns, Merge and Historic look for matching rows in the partitions that the slice holds. For a key that can move, both also look in the other partitions, unless [`move_keys`](#the-move_keys-setting) is `false`: see [Merge](#moved-keys-in-merge) and [Historic](#keys-that-move-to-another-partition).
 
 - An empty partition value (null, or an empty string, which is stored as null) is matched like any other value.
 - Values from the slice are compared in the data type of the partition column in the Silver table. With Merge, for example, the text `07` matches the integer partition `7`. A value that cannot be converted to that type matches no stored row.
@@ -341,7 +379,7 @@ The Historic strategy adds temporal tracking columns:
 1. **First run**: Falls back to Full strategy. An empty slice creates an empty table
 2. **Subsequent runs**:
    - An empty slice changes nothing in the destination. `allow_empty_full_load` has no effect on Historic
-   - Matches on primary key WHERE `IsCurrent = true`
+   - Matches on primary key WHERE `IsCurrent = true`, and also on partition when [`move_keys`](#the-move_keys-setting) is `false`
    - Applies [partition filters](#partition-filters) to limit merge scope
    - When source hash differs from target:
      - Close current version: Set `ValidTo` and `IsCurrent = false`
@@ -361,19 +399,24 @@ A source can deliver its own primary key column (`PK_<destination>`).
 
 - A delivered key is compared in the data type of the key column in the Silver table. When a source changes its key from text to number, the stored text `07` and the delivered number `7` are different keys.
 - When a delivered key occurs more than once in the slice and the table already has a current row for it, the load fails with `DuplicateBusinesskeyException` and nothing is written.
-- When such a key is new to the table, every row of it is added.
+- The exception is an entity with [`move_keys`](#the-move_keys-setting) set to `false`: there a delivered key can occur in several partitions of the slice. The load only fails when two records apply to the same stored row.
+- When such a key is new to the table, every row of it is added. With `move_keys` set to `false` this holds per partition. Two rows for the same new key in one partition then become two rows in the table, so deliver a key once per partition.
 
 ### Keys That Move to Another Partition
 
-When a key arrives in another partition, its old current version is closed and one new version is added.
+When a key arrives in another partition, its old current version is closed and one new version is added. If the key has no current row in the partitions of the slice and several outside them, all of those are closed.
 
 This applies when the partition of a key can change while the key stays the same: the source delivers the primary key, or at least one partition column is not a `businesskey`. Otherwise another partition value gives another primary key, which is a new record.
+
+With [`move_keys`](#the-move_keys-setting) set to `false`, the version in the other partition stays current and the key gets a current version of its own in the new partition. Use this when the same number in another administration is another record.
 
 ### More Than One Current Row
 
 A key can already have more than one current row. When it arrives in a slice again, its current rows in the [partitions of the slice](#partition-filters) are closed, one new version is added and a warning is logged. This also happens when the content did not change. The closed rows stay in the history.
 
 Current rows in a partition that the slice does not hold stay current, as long as the key also has a current row in a partition of the slice. They are repaired by a slice that holds all those partitions and delivers the key.
+
+With [`move_keys`](#the-move_keys-setting) set to `false`, a current row per partition is normal. Only a key with several current rows in the same partition is repaired. Add the partition columns to the `SELECT` and the `GROUP BY` of the query below.
 
 A key that does not arrive again keeps its copies. To find keys with more than one current row, replace `<table>` with your table, `<key column>` with `PK_<destination>` and `<prefix>` with your system field prefix:
 
@@ -398,8 +441,10 @@ Nothing is written by the load that stops, and it can be run again. Delta's own 
 Known limits:
 
 - Not every overlap stops a load. When another load has already written a different change to a key that this load also changes, that version can be closed and replaced by the version of this load.
-- Two loads at the same time that each add the same new key in different partitions can leave two current rows. The query under [More Than One Current Row](#more-than-one-current-row) finds them.
-- With `delete_missing`, see the [limit on concurrent loads](DELETE_INFERENCE.md#rows-added-by-another-load).
+- With [`move_keys`](#the-move_keys-setting) on, two loads at the same time that each add the same new key in different partitions can leave two current rows. The query under [More Than One Current Row](#more-than-one-current-row) finds them.
+- With `delete_missing`, see the [limits on concurrent loads](DELETE_INFERENCE.md#loads-at-the-same-time).
+
+To load several partitions of one table at the same time, see [Loading partitions at the same time](#loading-partitions-at-the-same-time).
 
 ### Columns and Data Types
 
@@ -522,7 +567,7 @@ Loading the same slice again with the same `processing.time` writes nothing in H
 
 ### Duplicate Business Keys
 
-If the source slice contains duplicate business keys, processing fails with `DuplicateBusinesskeyException`. This prevents data quality issues in the silver layer. For a primary key that the source delivers itself, Historic applies the rules under [Delivered Primary Keys](#delivered-primary-keys).
+If the source slice contains duplicate business keys, processing fails with `DuplicateBusinesskeyException`. This prevents data quality issues in the silver layer. It also applies when the duplicates are in different partitions, whatever the value of [`move_keys`](#the-move_keys-setting). For a primary key that the source delivers itself, Historic applies the rules under [Delivered Primary Keys](#delivered-primary-keys).
 
 ### Repeated Key
 

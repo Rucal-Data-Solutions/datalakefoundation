@@ -100,8 +100,9 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
 
   def allowEmptyFullLoad: Boolean = allowEmptyFull
 
-  /** Whether Merge looks for a key outside the partitions of the slice and moves its row. Another
-    * value than true or false fails, because rows can be lost when it is read as true.
+  /** Whether Merge and Historic look for a key outside the partitions of the slice and move its
+    * row. When false, a row is its key and its partition. Another value than true or false fails,
+    * because rows can be lost when it is read as true.
     */
   def moveKeys: Boolean =
     entity.Settings.get("move_keys").forall { value =>

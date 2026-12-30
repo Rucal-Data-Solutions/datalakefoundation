@@ -1,5 +1,71 @@
 # Datalake Foundation Release Notes
 
+## v1.8.1
+
+This release makes `move_keys` work for Historic too, and makes `false` mean the same in every load: a key has its own row in each partition. **Read this before you load several administrations into one table, and check your connections for `move_keys` before you upgrade.**
+
+Coming from a version before 1.8.0? The [notes of v1.8.0](#v180) apply as well.
+
+### Check tables with overlapping numbers
+
+A partition divides a table, for example per year or per administration. It does not have to be part of the `businesskey`.
+
+When the same number is a different record in another administration, and the administration is a `partition` but not a `businesskey`, the default (`true`) takes rows away. A number that has no row yet in its own administration takes the row of the other one: Merge overwrites it, Historic closes it. When there is one such row, the load succeeds without a warning. This is how Merge and Historic have worked since 1.8.0, and in 1.8.0 Historic had no setting to prevent it. That is the reason for this release.
+
+Set `move_keys` to `false` on such entities:
+
+```json
+{
+  "id": 2,
+  "name": "customer",
+  "processtype": "historic",
+  "columns": [
+    {"name": "customer_id", "fieldroles": ["businesskey"]},
+    {"name": "administration", "fieldroles": ["partition"]}
+  ],
+  "settings": {
+    "move_keys": false
+  }
+}
+```
+
+### `move_keys` for Merge and Historic
+
+`move_keys` is a boolean, default `true`, on the entity or the connection. The entity value wins.
+
+- **`true`**: the row of a key that arrives in another partition moves along. Use it when a key is one record in the whole table.
+- **`false`**: a row is the key plus the values of all partition columns. A load only changes the row in its own partition. Use it when the same number in another administration is another record, or when administrations are loaded into one table at the same time. When a key really changes partition, its old row stays.
+- An empty partition value (null, or an empty string) is a partition of its own.
+- Another value than `true` or `false` makes the load fail before anything is written, now for Historic too.
+
+What to know when you use `false`:
+
+- **Merge:** a key no longer moves between the partitions of one slice either. It gets a second row. In 1.8.0 it still moved.
+- **Delete records:** fill the partition columns. An empty one matches every value within the partitions of the slice. When the whole slice leaves the column empty, only the empty partition is searched: rows in other partitions are not deleted and the load logs a warning.
+- **Overlapping numbers in one slice:** a primary key that the library builds can occur only once in a slice, also across partitions. Otherwise the load fails on duplicate keys. Load such administrations in separate slices. A primary key that the source delivers can occur in several partitions of one slice.
+- **Loads at the same time:** loads of different partitions can write to the same table at the same time. With `delete_missing` they can still fail with a `ConcurrentAppendException`, as in earlier versions. Run those one after the other, or run the failed load again.
+
+See [The `move_keys` setting](docs/processing/PROCESSING_STRATEGIES.md#the-move_keys-setting) for the rules.
+
+### Log and error messages
+
+- Merge and Historic log it when they look for keys in other partitions: `Checked for keys outside the partitions of the slice in <ms> ms, <n> key(s) move.` A number above 0 on a table where keys should not move is a reason to check `move_keys`.
+- Merge stops sooner when a key would move but has more than one row in other partitions. The message of `RepeatedKeyException` can now start with `At least one key of the slice has no row in the partitions of the slice and more than one row outside them` instead of a number of keys.
+
+### Migration notes
+
+| Topic | Action required |
+|---|---|
+| **`move_keys` on a connection** | In 1.8.0 Historic ignored it. It now also applies to the Historic entities of that connection. Where their keys do have to move, set `"move_keys": true` on the entity. |
+| **Invalid values of `move_keys`** | Historic loads now fail on them. Use `true` or `false`. |
+| **Historic tables with overlapping numbers per administration** | Upgrade and set `"move_keys": false` before the next load. You can set it before the upgrade, but 1.8.0 ignores it for Historic. |
+| **Rows that already moved** | The setting does not bring them back. Load a slice with all records of the administration that lost rows, after you set `move_keys` to `false`. |
+| **Merge entities with `move_keys` set to `false`** | Keys no longer move between the partitions of one slice. Check slices with several partitions, and fill the partition columns in delete records. |
+| **First Historic load on a table of a version before 1.8.0** | It converts the source hash once and reads the whole table. Do not run other loads on that table meanwhile, also not of other partitions. |
+| **Log monitoring** | If you match on the number of keys in the message of `RepeatedKeyException`, allow for the new text. |
+
+---
+
 ## v1.8.0
 
 This release changes how `SourceHash` is calculated, Merge no longer writes unchanged rows and moves keys that change partition, and a Historic load is written in one commit. No setting or script is needed to move existing tables, except for Merge entities that [keep a row per partition](#merge-moves-keys-that-change-partition). **Read the migration notes before you upgrade: you cannot go back to an earlier version.**

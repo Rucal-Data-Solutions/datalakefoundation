@@ -60,6 +60,8 @@ private[processing] object HistoricSource {
     *   the key of a slice row as it is compared, in the type of the destination
     * @param allKeys
     *   whether every key of the slice has to be there, or only keys with work
+    * @param identity
+    *   the source carries its columns, for the merge to match on
     */
   def apply(
       slice: DataFrame,
@@ -69,7 +71,8 @@ private[processing] object HistoricSource {
       hash: String,
       evolves: Boolean,
       allKeys: Boolean,
-      broadcastRows: Long
+      broadcastRows: Long,
+      identity: PartitionIdentity
   ): DataFrame = {
     // Without schema evolution a new column is left out, at every depth.
     val columns: Seq[StructField] =
@@ -84,7 +87,7 @@ private[processing] object HistoricSource {
     val types = slice.select(values: _*).schema
 
     val tally = classification.counts
-    val wide = wideRows(slice, classification, keyValue, values, broadcastRows)
+    val wide = wideRows(slice, classification, keyValue, values, broadcastRows, identity)
 
     val narrowRoles =
       Seq(Changed, Repair, Moved, MovedRepair) ++ (if (allKeys) Seq(Unchanged) else Nil)
@@ -106,7 +109,7 @@ private[processing] object HistoricSource {
                   .when(col(Kind) === Repair, Close)
                   .otherwise(Move)
                   .as(Role)
-              ): _*
+              ) ++ identity.names.map(col(_)): _*
             )
         )
 
@@ -120,7 +123,8 @@ private[processing] object HistoricSource {
       classification: Classification,
       keyValue: Column,
       values: Seq[Column],
-      broadcastRows: Long
+      broadcastRows: Long,
+      identity: PartitionIdentity
   ): Option[DataFrame] = {
     val tally = classification.counts
     val versioned = Seq(Changed, Repair, Moved, MovedRepair)
@@ -132,8 +136,10 @@ private[processing] object HistoricSource {
     def keysOf(roles: Seq[String]) =
       classification.rows
         .where(col(Kind).isin(roles: _*))
-        .select(col(Key), col(Kind).as(Role))
-    val onKey = keyValue <=> col(Key)
+        .select(Seq(col(Key), col(Kind).as(Role)) ++ identity.names.map(col(_)): _*)
+    val onKey = identity.slice.zip(identity.names).foldLeft(keyValue <=> col(Key)) {
+      case (on, (value, name)) => on && value <=> col(name)
+    }
 
     if (work == 0) None
     else {
@@ -160,7 +166,7 @@ private[processing] object HistoricSource {
           values ++ Seq(
             when(col(Role) === New, keyValue).as(MergeKey),
             when(col(Role) === New, New).otherwise(Version).as(Role)
-          ): _*
+          ) ++ identity.sliceColumns: _*
         )
       )
     }

@@ -1,6 +1,15 @@
 package datalake.processing
 
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.atomic.AtomicLong
+
 import io.delta.tables.DeltaTable
+import org.apache.spark.scheduler.{
+  SparkListener,
+  SparkListenerJobEnd,
+  SparkListenerJobStart,
+  SparkListenerTaskEnd
+}
 import org.apache.spark.sql.{ DataFrame, Row, SparkSession }
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.streaming.StreamingQuery
@@ -84,14 +93,17 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
     }
   }
 
-  private def merge(broadcastRows: Long): ProcessStrategy =
+  private def merge(
+      broadcastRows: Long,
+      collectedKeys: Long = MovedKeys.CollectedKeys
+  ): ProcessStrategy =
     new ProcessStrategy {
       override val Name: String = "limitedmerge"
 
       def Process(
           processing: Processing
       )(implicit spark: SparkSession): Option[StreamingQuery] =
-        Merge.run(processing, broadcastRows)
+        Merge.run(processing, broadcastRows, collectedKeys)
     }
 
   private def loadDf(
@@ -399,16 +411,22 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
     history.agg(max("version")).head().getLong(0)
   }
 
-  /** Expects the load to stop for `keys` keys, without a commit. */
-  private def stops(e: Entity, keys: Int, limit: Long = HistoricClassification.BroadcastKeys)(
-      slice: DataFrame
-  ): Unit = {
+  // What the message says when the search stopped before it had every row.
+  private val atLeastOne = "At least one key"
+
+  /** Expects the load to stop with `keys` in the message, without a commit. */
+  private def stops(
+      e: Entity,
+      keys: String,
+      limit: Long = HistoricClassification.BroadcastKeys,
+      collectedKeys: Long = MovedKeys.CollectedKeys
+  )(slice: DataFrame): Unit = {
     val before  = rows(e)
     val current = version(e)
     val error = intercept[RepeatedKeyException] {
-      loadDf(e, slice, strategy = Some(merge(limit)))
+      loadDf(e, slice, strategy = Some(merge(limit, collectedKeys)))
     }
-    error.getMessage should include(s"$keys key(s)")
+    error.getMessage should include(keys)
     error.getMessage should include("Nothing was written")
     error.getMessage should include("move_keys")
     error.getMessage should include(e.getOutput.silver.toString)
@@ -439,7 +457,7 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
       copy(e, elsewhere)
 
       // Key 2 has one row elsewhere and would move, key 9 is new.
-      stops(e, 1, limit)(
+      stops(e, "1 key(s)", limit)(
         frame(Seq(Rec(1, "A", "west"), Rec(2, "B", "west"), Rec(9, "i", "west")))
       )
     }
@@ -450,7 +468,7 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
     load(e, three: _*)
     copy(e, "south", deleted = true)
 
-    stops(e, 1)(frame(Seq(delete(1))))
+    stops(e, atLeastOne)(frame(Seq(delete(1))))
   }
 
   test("a delivered key that is twice in the slice does not count as a repeated row") {
@@ -475,7 +493,7 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
       append(e, read(e).limit(1).withColumn("Region", lit(d)).localCheckpoint())
     )
 
-    stops(e, 1)(frame(Seq(Rec(1, "new", "2024-01-04"))))
+    stops(e, atLeastOne)(frame(Seq(Rec(1, "new", "2024-01-04"))))
   }
 
   for ((where, own, connection) <- Seq(
@@ -602,6 +620,176 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
       expr(s"source.$key = target.$key"),
       HistoricClassification.BroadcastKeys
     ) shouldBe None
+  }
+
+  /** The number of rows that the tasks of `body` read from files. */
+  private def rowsRead(body: => Unit): Long = {
+    val context = spark.sparkContext
+    val read    = new AtomicLong(0)
+    val last    = new CountDownLatch(1)
+    val group   = s"rows_read_${System.nanoTime()}"
+    val listener = new SparkListener {
+      @volatile private var sentinel = -1
+      override def onTaskEnd(end: SparkListenerTaskEnd): Unit = {
+        if (end.taskMetrics != null) read.addAndGet(end.taskMetrics.inputMetrics.recordsRead)
+        ()
+      }
+      override def onJobStart(start: SparkListenerJobStart): Unit =
+        if (Option(start.properties).exists(_.getProperty("spark.jobGroup.id") == group))
+          sentinel = start.jobId
+      override def onJobEnd(end: SparkListenerJobEnd): Unit =
+        if (end.jobId == sentinel) last.countDown()
+    }
+    context.addSparkListener(listener)
+    try {
+      body
+      // Events arrive in order, so all of the body is in once this job is.
+      context.setJobGroup(group, group)
+      try context.parallelize(Seq(1), 1).count()
+      finally context.clearJobGroup()
+      last.await(30, TimeUnit.SECONDS) shouldBe true
+      read.get
+    } finally context.removeSparkListener(listener)
+  }
+
+  // A key is looked up in "north", where the slice is, while "south" holds 1000 rows in one file.
+  private def searchRead(extra: Seq[(String, String)])(found: Option[MovedKeys.Found] => Unit) = {
+    import spark.implicits._
+    val path = s"$testBasePath/silver/search_${System.nanoTime()}"
+    val south = (1 to 1000).map(i => (s"k$i", "south")) ++ extra
+    (south :+ (("n1", "north")))
+      .toDF("PK", "Region")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .partitionBy("Region")
+      .save(path)
+    val table = DeltaTable.forPath(spark, path).toDF
+    table.count()
+    val partitions = Seq(PartitionValues("Region", Seq("north"), holdsNull = false))
+    rowsRead {
+      found(
+        MovedKeys.find(
+          Seq("k500").toDF("PK"),
+          1,
+          table,
+          "PK",
+          partitions,
+          PartitionCondition(partitions, table.schema).get,
+          expr("source.PK = target.PK"),
+          HistoricClassification.BroadcastKeys
+        )
+      )
+    }
+  }
+
+  test("the search reads the other partitions twice at most, the lookup and the check for copies") {
+    val read = searchRead(Nil) { found =>
+      found.map(_.partitions.head.values.toSet) shouldBe Some(Set("north", "south"))
+      ()
+    }
+    info(s"rows read: $read")
+    // Once to find the row and once to look for a copy of a key that stays.
+    read should be < 2500L
+  }
+
+  test("the search stops in one pass on a key with two rows elsewhere") {
+    val read = searchRead(Seq("k500" -> "south")) { found =>
+      found.map(_.repeated > 0) shouldBe Some(true)
+      ()
+    }
+    info(s"rows read: $read")
+    read should be < 1500L
+  }
+
+  // 1 keeps everything on the grouped path when the slice has more unknown keys.
+  private val collectLimits = Seq(1L, 3L, MovedKeys.CollectedKeys)
+
+  for {
+    collected <- collectLimits
+    adaptive  <- Seq(true, false)
+  } test(s"as many rows elsewhere as unknown keys all move, collected $collected, AQE $adaptive") {
+    val e = entity()
+    load(e, three: _*)
+    val moved = Seq(Rec(1, "a", "west"), Rec(2, "B", "west"), Rec(3, "c", "west"))
+
+    spark.conf.set("spark.sql.adaptive.enabled", adaptive.toString)
+    try
+      summaries(Merge)(
+        loadDf(e, frame(moved), strategy = Some(merge(1000, collected)))
+      ) shouldBe Seq(metrics(records = 3, updated = 3))
+    finally spark.conf.unset("spark.sql.adaptive.enabled")
+
+    rows(e) shouldBe live(moved: _*)
+  }
+
+  for {
+    collected <- collectLimits
+    adaptive  <- Seq(true, false)
+  } test(s"one row more than unknown keys stops the load, collected $collected, AQE $adaptive") {
+    val e = entity()
+    load(e, three: _*)
+    copy(e, "south")
+
+    // Three unknown keys, four rows. Only the grouped path reads enough to count the keys.
+    val said = if (collected >= 3) atLeastOne else "1 key(s)"
+    spark.conf.set("spark.sql.adaptive.enabled", adaptive.toString)
+    try
+      stops(e, said, collectedKeys = collected)(
+        frame(Seq(Rec(1, "A", "west"), Rec(2, "B", "west"), Rec(3, "C", "west")))
+      )
+    finally spark.conf.unset("spark.sql.adaptive.enabled")
+  }
+
+  test("a delivered key twice in the slice does not hide the number of rows elsewhere") {
+    val e = entity()
+    loadDf(e, keyed(e, ("k1", 1, "a", "north"), ("k2", 2, "b", "north")))
+    append(e, read(e).where(col("ID") === 1).withColumn("Region", lit("south")).localCheckpoint())
+
+    // Two rows in the slice and two elsewhere: all are read, and counted per key.
+    stops(e, "1 key(s)")(keyed(e, ("k1", 1, "b", "west"), ("k1", 1, "c", "west")))
+  }
+
+  test("a key of another type than in the destination is not counted by the driver") {
+    val e = entity()
+    def run(records: (Long, Int, String, String)*) = {
+      import spark.implicits._
+      records
+        .toDF(s"PK_${e.Destination}", "ID", "name", "Region")
+        .withColumn("SeqNr", lit(100L))
+    }
+    loadDf(e, run((1L, 1, "a", "north"), (2L, 2, "b", "north")))
+    def asInt(df: DataFrame) =
+      df.withColumn(s"PK_${e.Destination}", col(s"PK_${e.Destination}").cast("int"))
+
+    loadDf(e, asInt(run((1L, 1, "a", "south"))))
+    rows(e) shouldBe Seq((1, "a", "south", false), (2, "b", "north", false))
+
+    append(e, read(e).where(col("ID") === 1).withColumn("Region", lit("west")).localCheckpoint())
+    stops(e, "1 key(s)")(asInt(run((1L, 1, "c", "east"))))
+  }
+
+  test("a load that searches elsewhere logs how long it took and how many keys move") {
+    val e = entity()
+    load(e, three: _*)
+    def searches(records: Rec*) =
+      messages(Merge)(load(e, records: _*)).filter(_.startsWith("Checked for keys outside"))
+
+    def moving(records: Rec*) = searches(records: _*).map(_.split("ms, ").last)
+
+    moving(Rec(1, "a", "south"), Rec(9, "i", "south")) shouldBe Seq("1 key(s) move.")
+    // A new key that is nowhere else: the other partitions are read.
+    moving(Rec(10, "j", "south")) shouldBe Seq("0 key(s) move.")
+    // All keys are in the partitions of the slice, the line is there all the same.
+    moving(Rec(9, "I", "south"), Rec(10, "j", "south")) shouldBe Seq("0 key(s) move.")
+    spark.conf.set("spark.sql.adaptive.enabled", "false")
+    try moving(Rec(9, "i", "south")) shouldBe Seq("0 key(s) move.")
+    finally spark.conf.unset("spark.sql.adaptive.enabled")
+    // A load that stops says so itself.
+    append(e, read(e).where(col("ID") === 1).withColumn("Region", lit("west")).localCheckpoint())
+    messages(Merge) {
+      an[RepeatedKeyException] should be thrownBy load(e, Rec(1, "a", "east"))
+    }.filter(_.startsWith("Checked for keys outside")) shouldBe Nil
   }
 
   test("an empty slice changes nothing") {

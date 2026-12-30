@@ -52,7 +52,7 @@ During the merge operation, records in the target that:
 1. Fall within the watermark window
 2. Match the partition filter (if applicable)
 3. Are NOT already deleted
-4. Have no matching record in the source
+4. Have no matching record in the source. With [`move_keys`](PROCESSING_STRATEGIES.md#the-move_keys-setting) set to `false`, a record with the same key in another partition is no match
 
 ...are candidates for deletion.
 
@@ -149,6 +149,10 @@ Current:  2024-12-31  (11 month gap)
 ```
 
 If the source system only provides recent changes, records modified in the middle of this gap may be incorrectly marked as deleted. Design your watermark expressions to minimize gaps.
+
+### Loads at the Same Time
+
+Loads with `delete_missing` that write to the same table at the same time can conflict and fail with Delta's `ConcurrentAppendException`, also when each load has its own partition and [`move_keys`](PROCESSING_STRATEGIES.md#the-move_keys-setting) is `false`. Run them one after the other, or run the failed load again.
 
 ### Rows Added by Another Load
 
