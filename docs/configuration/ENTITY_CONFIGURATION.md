@@ -36,7 +36,7 @@ An entity represents a data table or dataset that flows through the bronze-to-si
 | `secure` | Boolean | No | Use secure container suffix paths (default: `false`) |
 | `connection` | String | Yes | Reference to a connection definition |
 | `connectiongroup` | String | No | Connection-level grouping |
-| `processtype` | String | Yes | Processing strategy: `full`, `merge`, `historic`, or `stream` |
+| `processtype` | String | Yes | Processing strategy: `full`, `merge`, or `historic` |
 | `watermark` | Array | No | Watermark column definitions for incremental processing |
 | `columns` | Array | No | Column definitions with types and roles |
 | `settings` | Object | No | Entity-specific settings (override connection/environment) |
@@ -274,25 +274,6 @@ Example: a Merge entity that keeps a row per load date turns off moving keys:
   }
 }
 ```
-
-### Streaming Settings
-
-When `processtype` is set to `stream`, the following additional settings configure the streaming behavior:
-
-| Setting | Level | Required | Default | Description |
-|---------|-------|----------|---------|-------------|
-| `stream_source` | Entity | No | `rate` | Streaming source format: `parquet`, `json`, `csv`, `orc`, `avro`, `kafka`, `kinesis`, or `rate` |
-| `stream_write_strategy` | Entity | No | `merge` | Write strategy for micro-batches: `full`, `merge`, `delta`, or `historic` |
-| `stream_trigger` | Entity | No | `processingTime` | Trigger type: `processingTime`, `availableNow`, or `once` (deprecated) |
-| `stream_trigger_interval` | Entity | No | `0 seconds` | Trigger interval (only applies to `processingTime` trigger) |
-| `stream_path` | Entity | Conditional | — | Source path (required for file-based sources: parquet, json, csv, orc, avro) |
-| `checkpoint_location` | Entity | Conditional | Auto-computed | Checkpoint directory (required for `catalog` output, auto-computed for `paths` output) |
-| `stream_max_offsets` | Entity | No | — | Maximum offsets per trigger (maps to `maxOffsetsPerTrigger`) |
-| `stream_option.*` | Entity | No | — | Passthrough options to the stream reader (prefix stripped) |
-| `reader_option_*` | Entity | No | — | Passthrough options with underscore-to-dot mapping (e.g., `reader_option_kafka_bootstrap_servers` becomes `kafka.bootstrap.servers`) |
-| `{source}.*` | Entity | No | — | Source-specific options (e.g., `kafka.bootstrap.servers`) |
-
-See [Streaming Processing](../processing/STREAMING.md) for detailed documentation.
 
 ### Expression Variables
 

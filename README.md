@@ -63,25 +63,7 @@ processing.Process(Full)
 - Changed rows are closed off (`ValidTo` set, `IsCurrent = false`) and a new row is inserted.
 - Closing old versions and adding new ones happens in one commit.
 
-### 3.4. Streaming processing
-
-**Stream** enables continuous micro-batch ingestion using Spark Structured Streaming. It supports file-based sources (Parquet, JSON, CSV, ORC, Avro), message queues (Kafka, Kinesis) and a test source (rate). Each micro-batch goes through the same transformation pipeline as batch strategies, then writes using a configurable write strategy (full, merge or historic).
-
-```scala
-val entity = metadata.getEntity(42)
-val processing = new Processing(entity, "")  // streaming reads from its configured source, not a slice file
-val query: Option[StreamingQuery] = processing.Process(Stream)
-
-// StreamingQuery lifecycle
-query.foreach { q =>
-  q.awaitTermination()  // blocks until stopped or error
-  q.stop()              // graceful shutdown
-}
-```
-
-> Streaming entities return `Some(StreamingQuery)` instead of `None`. The caller is responsible for managing the query lifecycle.
-
-### 3.5. Processing time override
+### 3.4. Processing time override
 
 All strategies accept an optional `processing.time` option (ISO‑8601). If absent, current time is used. Invalid timestamps are logged and default to current time.
 
@@ -92,6 +74,10 @@ processing.Process(Historic)
 ```
 
 *Disclaimer:* The library does not validate temporal succession; providing an earlier `processing.time` than already processed data can result in inconsistent `ValidFrom/ValidTo` ranges.
+
+### 3.5. Streaming
+
+Continuous ingestion with Spark Structured Streaming is an enterprise feature that is installed separately and is not part of this library. Contact Rucal Data Solutions at support@rucal.nl if you need it.
 
 ## 4. Metadata management
 
@@ -189,7 +175,6 @@ For detailed documentation on specific topics, see:
 
 **Processing**
 - [Processing Strategies](docs/processing/PROCESSING_STRATEGIES.md) – Full, Merge, and Historic strategies in depth
-- [Streaming Processing](docs/processing/STREAMING.md) – Continuous micro-batch ingestion with Structured Streaming
 - [Watermarks](docs/processing/WATERMARKS.md) – Incremental processing with watermark expressions
 - [Delete Inference](docs/processing/DELETE_INFERENCE.md) – Automatic soft-delete detection for missing records
 

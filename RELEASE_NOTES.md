@@ -111,8 +111,8 @@ With Merge, copies stay until you remove them. A later change is applied to the 
 | **Rows with an empty hash** | Earlier versions never updated them. Merge now updates them. The one-time Historic conversion fills the hash without adding a version. On a table that already carries the property `datalakefoundation.sourceHash`, an empty hash counts as a change and Historic adds one version. |
 | **Fewer changes than before** | Columns that the library fills itself, such as the primary key and `lastSeen`, no longer count, also when the source delivers a column with that name. A source that starts delivering `deleted` only changes the rows where it is true. |
 | **Models that use `SourceHash`** | They see other values. |
-| **Stream entities** | They keep the old hash until the stream plugin is updated. Do not let a stream entity and a Merge or Historic entity of this version write the same table. |
-| **Moving an entity from Merge or Historic to `stream`** | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
+| **Stream entities**¹ | They keep the old hash until the stream plugin is updated. Do not let a stream entity and a Merge or Historic entity of this version write the same table. |
+| **Moving an entity from Merge or Historic to `stream`**¹ | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
 | **Merge entities with a row per partition** | Set `"move_keys": false` before you upgrade. Without it, a key with one earlier row moves. See [Merge moves keys that change partition](#merge-moves-keys-that-change-partition). |
 | **Merge keys that moved to another partition before** | Their extra rows make a load stop with `RepeatedKeyException` when the key arrives in a new partition. Remove the outdated rows with the help of the Merge query above, or set `move_keys` to `false`. |
 | **Partitioned Merge and Historic tables** | Check for copies of rows with an empty partition value and remove them. See [Empty and special partition values](#empty-and-special-partition-values). |
@@ -120,6 +120,8 @@ With Merge, copies stay until you remove them. A later change is applied to the 
 | **Retries of Historic loads** | Retry on `ConcurrentLoadException` as well as on Delta's concurrency errors. |
 | **Delivered primary keys** | Check for Historic entities whose source changed the type of its key, for example from text to number. Keys that are written differently no longer match. |
 | **`delete_missing` with empty partition values** | The first loads after the upgrade can mark rows as deleted that were never marked before. |
+
+¹ Streaming is an enterprise feature that is installed separately and is not part of this library. Contact Rucal Data Solutions at support@rucal.nl if you need it.
 
 ---
 
@@ -183,42 +185,16 @@ The first load of an unpartitioned entity into a new Unity Catalog schema with a
 
 ## v1.7.0
 
-### Streaming processing strategy
+### Return value of `Process()`
 
-Datalake Foundation now supports **continuous micro-batch ingestion** via the new `stream` processing strategy. This is the first strategy that uses Spark Structured Streaming, enabling near-real-time data pipelines alongside the existing batch strategies.
-
-**New features:**
-- **Stream strategy** (`processtype: "stream"`) — processes data continuously using `foreachBatch`, applying the same transformation pipeline as batch strategies
-- **Pluggable write strategies** — each micro-batch can write using `full` (append), `merge` (Delta MERGE with upsert), or `historic` (SCD Type 2)
-- **Multiple source types** — file-based (parquet, json, csv, orc, avro), message queues (kafka, kinesis), and test sources (rate)
-- **Configurable triggers** — `processingTime` (with interval), `availableNow`, and `once` (deprecated)
-- **Automatic checkpoint management** — auto-computed for file-path outputs; explicit configuration required for Unity Catalog table outputs
-- **Per-batch metrics** — `ProcessingSummary` emitted for each micro-batch with record counts and duration
-
-**Configuration settings:**
-- `stream_source` — streaming source format (default: `rate`)
-- `stream_write_strategy` — write strategy per micro-batch (default: `merge`)
-- `stream_trigger` / `stream_trigger_interval` — trigger configuration
-- `stream_path` — source path (required for file-based sources)
-- `checkpoint_location` — checkpoint directory
-- `stream_max_offsets` — rate limiting (maps to `maxOffsetsPerTrigger`)
-- `stream_option.*` / `{source}.*` — passthrough options to stream reader
-
-**API change:**
-- `ProcessStrategy.Process()` now returns `Option[StreamingQuery]` instead of `Unit`. Batch strategies return `None`; streaming returns `Some(StreamingQuery)`. This is a **backward-compatible** change — existing code works without modification.
-
-**Limitations:**
-- Watermark columns are accepted but ignored in streaming mode (logged as warning)
-- Delete inference (`inferDeletesFromMissing`) is disabled — micro-batches don't represent complete data slices
-- Streaming entities do not call `getSource` or write watermark values
+`Process()` now returns `Option[StreamingQuery]` instead of `Unit`. Full, Merge and Historic return `None`. Existing code works without modification.
 
 ### Migration notes
 
 | Topic | Action required |
 |---|---|
-| **Existing batch code** | No changes required. This is backward-compatible — existing code works without modification. |
+| **Existing batch code** | No changes required. |
 | **Return type** | If you capture the return value of `Process()`, update your types from `Unit` to `Option[StreamingQuery]`. |
-| **New dependency** | No new runtime dependencies — Spark Structured Streaming is part of the Spark core. |
 
 ---
 
