@@ -62,8 +62,7 @@ private[processing] object HistoricClassification {
   }
 
   /** @param rows
-    *   per key, and partition when that is part of the identity, the columns `Key`, `SliceHash`,
-    *   `Rows`, `Deletable` and `Kind`, and those of the identity
+    *   per key the columns `Key`, `SliceHash`, `Rows`, `Deletable` and `Kind`
     * @param moved
     *   the partitions that hold current rows of moved keys
     */
@@ -95,53 +94,6 @@ private[processing] object HistoricClassification {
     }
   }
 
-  /** The number of stored rows that more than one record of the slice is about, which a delete
-    * that leaves a partition column free can do. Records with the same identity are one here,
-    * `Counts.repeatedKeys` counts those.
-    */
-  def rowsHitTwice(
-      classification: Classification,
-      sliceKeys: DataFrame,
-      current: DataFrame,
-      key: String,
-      identity: PartitionIdentity,
-      broadcastKeys: Boolean
-  ): Long = {
-    // Only a key with a free delete and another row can have such a stored row.
-    val candidates = classification.rows
-      .where(col(Key).isNotNull)
-      .groupBy(Key)
-      .agg(sum(Rows).as(Rows), max(identity.free.map(col(_)).reduce(_ || _)).as("__dlf_free"))
-      .where(col(Rows) > 1 && col("__dlf_free"))
-      .select(Key)
-    if (candidates.isEmpty) return 0L
-
-    val records = theirIdentities(
-      sliceKeys.join(candidates, Seq(Key), "left_semi"),
-      identity
-    )
-    current
-      .select(col(s"target.${quoted(key)}").as(Key) +: identity.storedColumns("target"): _*)
-      .join(candidates, Seq(Key), "left_semi")
-      .join(if (broadcastKeys) broadcast(records) else records, sameRow(identity))
-      .groupBy((Key +: identity.values).map(col(_)): _*)
-      .agg(countDistinct(struct(identity.names.map(n => col(theirs(n))): _*)).as("__dlf_hits"))
-      .where(col("__dlf_hits") > 1)
-      .count()
-  }
-
-  private def theirs(name: String) = s"__dlf_d$name"
-
-  // The distinct identities of rows of the slice, renamed to join them with stored rows.
-  private def theirIdentities(sliceKeys: DataFrame, identity: PartitionIdentity): DataFrame =
-    sliceKeys.select((Key +: identity.names).map(n => col(n).as(theirs(n))): _*).distinct()
-
-  // Whether a stored row is the one that such an identity is about.
-  private def sameRow(identity: PartitionIdentity): Column =
-    identity.free.zip(identity.values).foldLeft(col(Key) === col(theirs(Key))) {
-      case (on, (free, value)) => on && (col(theirs(free)) || col(value) <=> col(theirs(value)))
-    }
-
   private def counted(rows: DataFrame): Counts =
     Counts(
       rows
@@ -159,31 +111,10 @@ private[processing] object HistoricClassification {
         .toMap
     )
 
-  // A stored row that a delete with a free partition column is about is compared with that delete.
-  // With two such records the row comes out twice, and `rowsHitTwice` stops the load.
-  private def withFreeDeletes(
-      stored: DataFrame,
-      sliceKeys: DataFrame,
-      identity: PartitionIdentity,
-      broadcastKeys: Boolean
-  ): DataFrame = {
-    val deletes =
-      theirIdentities(sliceKeys.where(identity.free.map(col(_)).reduce(_ || _)), identity)
-    val hit = col(theirs(Key)).isNotNull
-    stored
-      .join(if (broadcastKeys) broadcast(deletes) else deletes, sameRow(identity), "left")
-      .select(
-        Seq(col(Key), col(StoredHash), col(Deletable)) ++
-          identity.free.map(n => coalesce(col(theirs(n)), lit(false)).as(n)) ++
-          identity.values.map(n => when(hit, col(theirs(n))).otherwise(col(n)).as(n)): _*
-      )
-  }
-
   /** Compares the slice with the current rows in its partitions.
     *
     * @param sliceKeys
-    *   `Key` (in the type of the destination), `SliceHash` and the identity columns of every row
-    *   of the slice
+    *   `Key` (in the type of the destination) and `SliceHash` of every row of the slice
     * @param current
     *   the current rows in the partitions of the slice, aliased `target`
     * @param window
@@ -199,15 +130,12 @@ private[processing] object HistoricClassification {
       hash: String,
       window: Option[Column],
       differs: Column,
-      broadcastRows: Long,
-      identity: PartitionIdentity
+      broadcastRows: Long
   ): Classification = {
     val rows = current.select(
-      Seq(
-        col(s"target.${quoted(key)}").as(Key),
-        col(s"target.${quoted(hash)}").as(StoredHash),
-        window.fold(lit(false))(w => coalesce(w, lit(false))).as(Deletable)
-      ) ++ identity.storedColumns("target"): _*
+      col(s"target.${quoted(key)}").as(Key),
+      col(s"target.${quoted(hash)}").as(StoredHash),
+      window.fold(lit(false))(w => coalesce(w, lit(false))).as(Deletable)
     )
     // A small slice is broadcast, so that only the rows it needs are shuffled.
     val stored =
@@ -223,42 +151,32 @@ private[processing] object HistoricClassification {
           .drop("__dlf_hit")
       else rows.join(broadcast(sliceKeys.select(Key)), Seq(Key), "left_semi")
 
-    val identified =
-      if (identity.nonEmpty)
-        withFreeDeletes(stored, sliceKeys, identity, sliceRows <= broadcastRows)
-      else stored
-    val parts = identity.names.map(col(_))
-
     // A delivered hash can have any type, and the destination can hold it in another one.
     val sliceType = sliceKeys.schema(SliceHash).dataType
     val storedType = rows.schema(StoredHash).dataType
     val both = sliceKeys
       .select(
-        Seq(
-          col(Key),
-          col(SliceHash),
-          lit(null).cast(storedType).as(StoredHash),
-          lit(1L).as("__dlf_s"),
-          lit(0L).as("__dlf_d"),
-          lit(0L).as(Deletable)
-        ) ++ parts: _*
+        col(Key),
+        col(SliceHash),
+        lit(null).cast(storedType).as(StoredHash),
+        lit(1L).as("__dlf_s"),
+        lit(0L).as("__dlf_d"),
+        lit(0L).as(Deletable)
       )
       .unionByName(
-        identified.select(
-          Seq(
-            col(Key),
-            lit(null).cast(sliceType).as(SliceHash),
-            col(StoredHash),
-            lit(0L).as("__dlf_s"),
-            lit(1L).as("__dlf_d"),
-            col(Deletable).cast(LongType).as(Deletable)
-          ) ++ parts: _*
+        stored.select(
+          col(Key),
+          lit(null).cast(sliceType).as(SliceHash),
+          col(StoredHash),
+          lit(0L).as("__dlf_s"),
+          lit(1L).as("__dlf_d"),
+          col(Deletable).cast(LongType).as(Deletable)
         )
       )
 
     val classified = materialized(
       both
-        .groupBy(col(Key) +: parts: _*)
+        .groupBy(Key)
         .agg(
           sum("__dlf_s").as(Rows),
           sum("__dlf_d").as("__dlf_nd"),
@@ -267,18 +185,16 @@ private[processing] object HistoricClassification {
           first(StoredHash, ignoreNulls = true).as(StoredHash)
         )
         .select(
-          Seq(
-            col(Key),
-            col(SliceHash),
-            col(Rows),
-            col(Deletable),
-            // A null key never matches, so its rows are new.
-            when(col(Rows) > 0 && (col(Key).isNull || col("__dlf_nd") === 0), New)
-              .when(col(Rows) > 0 && col("__dlf_nd") > 1, Repair)
-              .when(col(Rows) > 0, when(differs, Changed).otherwise(Unchanged))
-              .when(col(Deletable) > 0, Missing)
-              .as(Kind)
-          ) ++ parts: _*
+          col(Key),
+          col(SliceHash),
+          col(Rows),
+          col(Deletable),
+          // A null key never matches, so its rows are new.
+          when(col(Rows) > 0 && (col(Key).isNull || col("__dlf_nd") === 0), New)
+            .when(col(Rows) > 0 && col("__dlf_nd") > 1, Repair)
+            .when(col(Rows) > 0, when(differs, Changed).otherwise(Unchanged))
+            .when(col(Deletable) > 0, Missing)
+            .as(Kind)
         )
     )
     try Classification(classified, counted(classified))

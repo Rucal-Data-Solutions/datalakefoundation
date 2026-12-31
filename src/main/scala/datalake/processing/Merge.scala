@@ -31,16 +31,17 @@ final object Merge extends ProcessStrategy {
     *   the largest number of rows or keys that is broadcast
     * @param collectedKeys
     *   the largest number of unknown keys that is looked up elsewhere in one pass
+    * @param warnedMoves
+    *   the number of moving keys from which the load can warn
     */
   private[processing] def run(
       processing: Processing,
       broadcastRows: Long = HistoricClassification.BroadcastKeys,
-      collectedKeys: Long = MovedKeys.CollectedKeys
+      collectedKeys: Long = MovedKeys.CollectedKeys,
+      warnedMoves: Long = MovedKeys.WarnedMoves
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env:Environment = processing.environment
 
-    // Read first, so that a wrong value also fails the first run.
-    val moveKeys = processing.moveKeys
     val isFirstRun = this.isFirstRun(processing.destination)
 
     if (isFirstRun) {
@@ -60,10 +61,10 @@ final object Merge extends ProcessStrategy {
             source,
             partitions,
             silver,
-            moveKeys,
             keyDelivered,
             broadcastRows,
-            collectedKeys
+            collectedKeys,
+            warnedMoves
           )
       }
     }
@@ -78,10 +79,10 @@ final object Merge extends ProcessStrategy {
       datalake_source: DatalakeSource,
       partitions: Seq[PartitionValues],
       silver: StructType,
-      moveKeys: Boolean,
       keyDelivered: Boolean,
       broadcastRows: Long,
-      collectedKeys: Long
+      collectedKeys: Long,
+      warnedMoves: Long
   )(implicit
       spark: SparkSession
   ): Option[StreamingQuery] = {
@@ -102,7 +103,6 @@ final object Merge extends ProcessStrategy {
 
     val businessKeys = processing.getEntity.Columns("businesskey").map(_.Name)
     val moved = partitionFilterColumn
-      .filter(_ => moveKeys)
       .filter(_ => MovedKeys.canMove(partitions, businessKeys, keyDelivered))
       .flatMap { here =>
         val started = System.nanoTime()
@@ -115,11 +115,15 @@ final object Merge extends ProcessStrategy {
           here,
           sameKey,
           broadcastRows,
-          moving =>
+          moving => {
             logger.info(
               "Checked for keys outside the partitions of the slice in " +
                 s"${(System.nanoTime() - started) / 1000000} ms, $moving key(s) move."
-            ),
+            )
+            MovedKeys
+              .manyMoving(moving, recordCount, processing.destination, warnedMoves)
+              .foreach(logger.warn(_))
+          },
           collectedKeys
         )
       }
@@ -132,8 +136,9 @@ final object Merge extends ProcessStrategy {
       throw RepeatedKeyException(
         s"$keys no row in the partitions of the slice and " +
           s"more than one row outside them in ${processing.destination}. Nothing was written. " +
-          "Remove the extra rows, or set \"move_keys\" to false in the settings of the entity " +
-          "to keep a row per partition."
+          "Remove the outdated rows, or, when the rows are different records, make the partition " +
+          "column a \"businesskey\". A key that the source delivers has to differ per partition " +
+          "itself."
       )
     }
     // The partitions of the slice and of the rows that are to move.
@@ -150,16 +155,7 @@ final object Merge extends ProcessStrategy {
           yield all && (coalesce(here, lit(false)) || !isOneOf(m.kept)(own))
       case None => reach
     }
-    val rowIdentity = PartitionIdentity(
-      moveKeys,
-      partitions,
-      businessKeys,
-      keyDelivered,
-      silver,
-      s"${env.SystemFieldPrefix}deleted"
-    )
-    val matching =
-      (inReach.toSeq ++ rowIdentity.matches("source", "target")).foldLeft(sameKey)(_ && _)
+    val matching = inReach.fold(sameKey)(sameKey && _)
     // Build the watermark window condition to scope delete detection
     // This creates a filter like: target.watermark_col >= previousValue AND target.watermark_col <= currentValue
     val watermarkCondition = watermarkWindowCondition(
@@ -204,7 +200,6 @@ final object Merge extends ProcessStrategy {
 
     // Count soft deletes from source alone (no join needed)
     val softDeletes = source.filter(col(s"${env.SystemFieldPrefix}deleted") === true).count()
-    rowIdentity.unreachableDeletes(partitions, softDeletes).foreach(logger.warn(_))
 
     // A destination without the deleted column gets it from the merge, with schema evolution on.
     def hasDeletedColumn(table: DataFrame): Boolean =

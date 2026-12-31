@@ -1,5 +1,6 @@
 package datalake.processing
 
+import datalake.metadata.OutputLocation
 import org.apache.spark.sql.{ Column, DataFrame, Row }
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
@@ -15,7 +16,39 @@ private[processing] object MovedKeys {
     */
   val CollectedKeys: Long = 100000L
 
+  /** A load warns when the keys that move are more than this share of its records, */
+  val WarnedShare: Double = 0.5
+
+  /** and at least this many. */
+  val WarnedMoves: Long = 100L
+
   private val RowKey = "__dlf_key"
+
+  /** The warning of a load in which many records move. Keys that are not unique over the
+    * partitions look the same, and lose or close the row of another record.
+    *
+    * @param moving
+    *   the number of keys that move
+    * @param records
+    *   the number of records of the slice
+    * @param warnedMoves
+    *   the number of moving keys from which the load can warn
+    */
+  def manyMoving(
+      moving: Long,
+      records: Long,
+      destination: OutputLocation,
+      warnedMoves: Long
+  ): Option[String] =
+    if (moving >= warnedMoves && moving > records * WarnedShare)
+      Some(
+        s"$moving key(s) of the $records record(s) of the slice move to another partition in " +
+          s"$destination, and their row in the old partition is no longer current. That is " +
+          "right when records change partition. If the same key in another partition is another " +
+          "record, make the partition column a \"businesskey\". A key that the source delivers " +
+          "has to differ per partition itself."
+      )
+    else None
 
   /** @param partitions
     *   the partitions of the slice and of the rows of the moved keys
@@ -38,7 +71,7 @@ private[processing] object MovedKeys {
       counted: Boolean = true
   )
 
-  /** A key can only be in several partitions when its partition can change while the key stays. */
+  /** A key can only have rows elsewhere when its partition can change while the key stays. */
   def canMove(
       partitions: Seq[PartitionValues],
       businessKeys: Seq[String],

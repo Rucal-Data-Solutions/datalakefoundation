@@ -92,7 +92,8 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
   /** Historic with the test entry. */
   private def historic(
       beforeMerge: () => Unit = () => (),
-      broadcastRows: Long = HistoricClassification.BroadcastKeys
+      broadcastRows: Long = HistoricClassification.BroadcastKeys,
+      warnedMoves: Long = MovedKeys.WarnedMoves
   ): ProcessStrategy =
     new ProcessStrategy {
       override val Name: String = "hookedhistoric"
@@ -100,7 +101,7 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
       def Process(
           processing: Processing
       )(implicit spark: SparkSession): Option[StreamingQuery] =
-        Historic.run(processing, beforeMerge, broadcastRows)
+        Historic.run(processing, beforeMerge, broadcastRows, warnedMoves)
     }
 
   private def loadDf(
@@ -241,6 +242,61 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
         read(e).where(col("ID") === 1).count() shouldBe 2
       }
     }
+  }
+
+  test("a load that searches elsewhere logs how long it took and how many keys move") {
+    val e = entity()
+    load(e, three)
+
+    messages(Historic)(load(e, Seq(Rec(1, "a", "south", 200L), Rec(9, "i", "south"))))
+      .filter(_.startsWith("Checked for keys outside"))
+      .map(_.split("ms, ").last) shouldBe Seq("1 key(s) move.")
+  }
+
+  private val four = (1 to 4).map(i => Rec(i, s"v$i"))
+
+  private def manyMoved(warned: Seq[String]) =
+    warned.filter(_.contains("move to another partition"))
+
+  // Loads four rows and then a slice of four records, of which the first `moving` move.
+  private def warnedAfter(moving: Int, minimum: Long): Seq[String] = {
+    val e = entity()
+    // Rows of the records that move are in "north", which the slice does not have.
+    val slice  = four.map(_.copy(region = "south"))
+    val stored = four.map(r => if (r.id <= moving) r else r.copy(region = "south"))
+    load(e, stored)
+    val warned = warnings(Historic)(
+      loadDf(e, frame(slice), strategy = Some(historic(warnedMoves = minimum)))
+    )
+    current(e) shouldBe cur(slice: _*)
+    manyMoved(warned).map(_.replace(e.getOutput.silver.toString, "<destination>"))
+  }
+
+  test("a load warns when more than half of its records move") {
+    warnedAfter(3, 2) shouldBe Seq(
+      "3 key(s) of the 4 record(s) of the slice move to another partition in <destination>, " +
+        "and their row in the old partition is no longer current. That is right when records " +
+        "change partition. If the same key in another partition is another record, make the " +
+        "partition column a \"businesskey\". A key that the source delivers has to differ per " +
+        "partition itself."
+    )
+    warnedAfter(3, 3) should have size 1
+    warnedAfter(2, 2) shouldBe Nil
+    warnedAfter(3, 4) shouldBe Nil
+  }
+
+  test("a load with few moving keys, or with only new keys, raises no warning") {
+    val e = entity()
+    load(e, four)
+    // Under the default minimum.
+    manyMoved(warnings(Historic)(load(e, four.map(_.copy(region = "south"))))) shouldBe Nil
+
+    val added = (5 to 8).map(i => Rec(i, s"v$i", "west"))
+    manyMoved(
+      warnings(Historic)(
+        loadDf(e, frame(added), strategy = Some(historic(warnedMoves = 1)))
+      )
+    ) shouldBe Nil
   }
 
   private def keyed(e: Entity, rows: (String, Int, String, String)*): DataFrame = {

@@ -27,8 +27,6 @@ private[processing] object HistoricMerge {
     *   whether `partitions` is wider than `slice`
     * @param deleteScope
     *   which current rows are deleted when the source does not match them
-    * @param identity
-    *   what a current row has to share with a source row next to the key
     */
   def apply(
       table: DeltaTable,
@@ -40,8 +38,7 @@ private[processing] object HistoricMerge {
       partitions: Option[Column],
       slice: Option[Column],
       hasMoved: Boolean,
-      deleteScope: Option[Column],
-      identity: PartitionIdentity
+      deleteScope: Option[Column]
   ): Unit = {
     val hash = s"${prefix}SourceHash"
     val s = (name: String) => col(s"source.${quoted(name)}")
@@ -55,7 +52,6 @@ private[processing] object HistoricMerge {
       Some(t(key) === s(MergeKey)),
       Some(t(prefix + "IsCurrent") === lit(true)),
       partitions,
-      identity.matchesStaged("source", "target"),
       // A row of a changed key in the partitions of another key is not the one that was compared.
       slice.filter(_ => hasMoved).map(role =!= Changed || _)
     ).flatten.reduce(_ && _)
@@ -89,7 +85,7 @@ private[processing] object HistoricMerge {
     // A row that closes and finds nothing lost its current row to another load.
     val closing = Seq(Changed, Close, Move)
     val inserts: Map[String, Column] = staged.schema.fields.toSeq
-      .filterNot(f => (Seq(Role, MergeKey) ++ identity.names).contains(f.name))
+      .filterNot(f => f.name == Role || f.name == MergeKey)
       .map { f =>
         val value =
           if (f.name.equalsIgnoreCase(hash))

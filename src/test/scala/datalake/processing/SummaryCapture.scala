@@ -25,14 +25,14 @@ trait SummaryCapture {
       body: => Unit
   ): (Seq[Map[String, Long]], Seq[String]) = {
     val data     = new java.util.concurrent.ConcurrentLinkedQueue[String]()
-    val warnings = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val messages = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val appender =
       new AbstractAppender("CapturedLog", null, null, true, Property.EMPTY_ARRAY) {
         override def append(event: LogEvent): Unit = {
           if (event.getContextData.getValue[String]("data_type") == "ProcessingSummary")
             data.add(event.getContextData.getValue[String]("data"))
           if (event.getLevel == level)
-            warnings.add(event.getMessage.getFormattedMessage)
+            messages.add(event.getMessage.getFormattedMessage)
           ()
         }
       }
@@ -57,7 +57,7 @@ trait SummaryCapture {
         case (key, JInt(value)) if key != "duration_ms" => key -> value.toLong
       }.toMap
     }
-    (metrics, warnings.toArray(Array.empty[String]).toSeq)
+    (metrics, messages.toArray(Array.empty[String]).toSeq)
   }
 
   protected def summaries(strategy: ProcessStrategy)(body: => Unit): Seq[Map[String, Long]] =
