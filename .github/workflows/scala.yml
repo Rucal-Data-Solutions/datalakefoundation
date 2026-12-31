@@ -10,6 +10,7 @@ on:
       - 'project/**'
       - '.scalafmt.conf'
       - '.github/workflows/**'
+      - '.github/scripts/test-group.sh'
   pull_request:
     branches: [ "main" ]
     paths:
@@ -19,19 +20,21 @@ on:
       - 'project/**'
       - '.scalafmt.conf'
       - '.github/workflows/**'
+      - '.github/scripts/test-group.sh'
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        os: [ubuntu-latest]
-        java: [17]
+  # A pull request and a push to main leave out the repeated variants; a release runs all.
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
 
-    runs-on: ${{matrix.os}}
+  dependency-submission:
+    runs-on: ubuntu-latest
 
     steps:
     - name: Checkout
@@ -40,15 +43,12 @@ jobs:
     - name: Set up Java
       uses: actions/setup-java@v4
       with:
-        java-version: ${{matrix.java}}
+        java-version: 17
         distribution: 'temurin'
         cache: 'sbt'
 
     - name: Setup sbt launcher
       uses: sbt/setup-sbt@v1
-
-    - name: Build and tests
-      run: sbt + test
 
     - name: Sbt Dependency Submission
       uses: scalacenter/sbt-dependency-submission@v2.2.2
@@ -99,7 +99,7 @@ jobs:
         gh pr comment "${{ github.event.number }}" --body "$body"
 
   nightly:
-    needs: build
+    needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency:

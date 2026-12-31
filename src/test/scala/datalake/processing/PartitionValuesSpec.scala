@@ -174,7 +174,10 @@ class PartitionValuesSpec extends AnyFunSuite with SparkSessionTest {
 
       // Historic appends the slice as it is and refuses another type, partitioned or not.
       for (ansi <- Seq(true, false) if kind == "merge") {
-        test(s"$kind: a string slice matches a $partitionType partition, ANSI $ansi") {
+        test(
+          s"$kind: a string slice matches a $partitionType partition, ANSI $ansi",
+          RepeatedVariant.when(!ansi && partitionType == "date"): _*
+        ) {
           withAnsi(ansi) {
             val e = entity(kind)
             val rows = Seq(Row3(1, "a", None), Row3(2, "b", Some(first)))
@@ -336,7 +339,10 @@ class PartitionValuesSpec extends AnyFunSuite with SparkSessionTest {
     )
   } {
     for (ansi <- Seq(true, false)) {
-      test(s"the condition is a partition filter, $partitionType partition, $what, ANSI $ansi") {
+      test(
+        s"the condition is a partition filter, $partitionType partition, $what, ANSI $ansi",
+        RepeatedVariant.when(!ansi && !(partitionType == "date" && what == "values and null")): _*
+      ) {
         withAnsi(ansi) {
           val e = entity("merge")
           val all = Seq(Row3(1, "a", Some(stored)), Row3(2, "b", None), Row3(3, "c", Some(other)))

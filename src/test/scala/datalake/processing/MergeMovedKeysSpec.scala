@@ -181,7 +181,7 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
   } {
     val what = s"${if (table) "table" else "path"}, deletion vectors $dv"
 
-    test(s"a moved key stays one row, $what") {
+    test(s"a moved key stays one row, $what", RepeatedVariant.when(table != dv): _*) {
       val e = entity(table = table)
       load(e, three: _*)
       spark.sql(
@@ -323,7 +323,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
   }
 
   for (limit <- Seq(0L, HistoricClassification.BroadcastKeys)) {
-    test(s"a computed key with the partition in the key is not looked up elsewhere, $limit") {
+    test(
+      s"a computed key with the partition in the key is not looked up elsewhere, $limit",
+      RepeatedVariant.when(limit == 0L): _*
+    ) {
       val e = entity(partitionInKey = true)
       load(e, three: _*)
       removeDataFiles(e, "north")
@@ -335,7 +338,8 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
 
     for (adaptive <- Seq(true, false))
       test(
-        s"nothing outside the slice is read when its keys are all there, $limit, AQE $adaptive"
+        s"nothing outside the slice is read when its keys are all there, $limit, AQE $adaptive",
+        RepeatedVariant.when(limit == 0L && adaptive): _*
       ) {
         // With delete_missing Delta reads the whole table in the merge itself.
         val e = entity()
@@ -355,7 +359,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
     // With 1 a slice of two keys is over the limit and its one unknown key is not.
     limit    <- Seq(1L, HistoricClassification.BroadcastKeys)
     adaptive <- Seq(true, false)
-  } test(s"a new key is added and a moved key moves, broadcast limit $limit, AQE $adaptive") {
+  } test(
+    s"a new key is added and a moved key moves, broadcast limit $limit, AQE $adaptive",
+    RepeatedVariant.when((limit == 1L) == adaptive): _*
+  ) {
     val e = entity()
     load(e, three: _*)
     val stays = Rec(3, "c", "south")
@@ -398,7 +405,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
   } {
     val what = s"delete_missing $deletes, collected $collected"
 
-    test(s"a copy stays when another key moves out of its partition, $what") {
+    test(
+      s"a copy stays when another key moves out of its partition, $what",
+      RepeatedVariant.when(deletes == (collected == 0L)): _*
+    ) {
       val e = entity(deletes)
       withCopy(e)
 
@@ -475,7 +485,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
     limit             <- Seq(0L, HistoricClassification.BroadcastKeys)
     (where, elsewhere) <- Seq("one partition" -> "north", "two partitions" -> "south")
   } {
-    test(s"a key with two rows elsewhere in $where stops the load, broadcast limit $limit") {
+    test(
+      s"a key with two rows elsewhere in $where stops the load, broadcast limit $limit",
+      RepeatedVariant.when((limit == 0L) == (elsewhere == "north")): _*
+    ) {
       val e = entity()
       load(e, three: _*)
       copy(e, elsewhere)
@@ -544,7 +557,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
 
   // With 8 the slice is over the limit and its keys without a row in "south" are not.
   for (limit <- Seq(1L, 8L, HistoricClassification.BroadcastKeys)) {
-    test(s"counts of a mixed slice with a reused processing time, broadcast limit $limit") {
+    test(
+      s"counts of a mixed slice with a reused processing time, broadcast limit $limit",
+      RepeatedVariant.when(limit == 1L): _*
+    ) {
       val e    = entity(deletes = true)
       val time = Some("2025-05-05T12:00:00")
       // The slice has no row in "north".
@@ -690,7 +706,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
   for {
     collected <- collectLimits
     adaptive  <- Seq(true, false)
-  } test(s"as many rows elsewhere as unknown keys all move, collected $collected, AQE $adaptive") {
+  } test(
+    s"as many rows elsewhere as unknown keys all move, collected $collected, AQE $adaptive",
+    RepeatedVariant.when(adaptive == (collected == 3L)): _*
+  ) {
     val e = entity()
     load(e, three: _*)
     val moved = Seq(Rec(1, "a", "west"), Rec(2, "B", "west"), Rec(3, "c", "west"))
@@ -708,7 +727,10 @@ class MergeMovedKeysSpec extends AnyFunSuite with SparkSessionTest with SummaryC
   for {
     collected <- collectLimits
     adaptive  <- Seq(true, false)
-  } test(s"one row more than unknown keys stops the load, collected $collected, AQE $adaptive") {
+  } test(
+    s"one row more than unknown keys stops the load, collected $collected, AQE $adaptive",
+    RepeatedVariant.when(adaptive == (collected == 3L)): _*
+  ) {
     val e = entity()
     load(e, three: _*)
     copy(e, "south")

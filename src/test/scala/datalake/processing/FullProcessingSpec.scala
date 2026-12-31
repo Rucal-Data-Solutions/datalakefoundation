@@ -681,7 +681,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
   Seq(false, true).foreach { useCatalog =>
     val location = if (useCatalog) "table" else "path"
 
-    test(s"Unpartitioned full load replaces everything with a dynamic session conf ($location)") {
+    test(
+      s"Unpartitioned full load replaces everything with a dynamic session conf ($location)",
+      RepeatedVariant.when(!useCatalog): _*
+    ) {
       val testId = uniqueId(s"static_$location")
       val (entity, output, paths) =
         createTestEntity(2200, testId, useCatalog = useCatalog, partitionOnSource = false)
@@ -695,7 +698,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
       finally dropTestDatabase(testId)
     }
 
-    test(s"Partitioned entity keeps partitions that are absent from the slice ($location)") {
+    test(
+      s"Partitioned entity keeps partitions that are absent from the slice ($location)",
+      RepeatedVariant.when(!useCatalog): _*
+    ) {
       val testId = uniqueId(s"keep_$location")
       val (entity, output, paths) =
         createTestEntity(2201, testId, useCatalog = useCatalog, partitionOnSource = true)
@@ -709,7 +715,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
       finally dropTestDatabase(testId)
     }
 
-    test(s"Unpartitioned entity on a partitioned table keeps absent partitions ($location)") {
+    test(
+      s"Unpartitioned entity on a partitioned table keeps absent partitions ($location)",
+      RepeatedVariant.when(!useCatalog): _*
+    ) {
       val testId = uniqueId(s"was_partitioned_$location")
       val (partitioned, output, paths) =
         createTestEntity(2202, testId, useCatalog = useCatalog, partitionOnSource = true)
@@ -838,7 +847,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
     val location = if (useCatalog) "table" else "path"
 
     Seq("full", "merge", "historic").foreach { processType =>
-      test(s"Empty first slice of $processType creates a partitioned table ($location)") {
+      test(
+        s"Empty first slice of $processType creates a partitioned table ($location)",
+        RepeatedVariant.when(!useCatalog): _*
+      ) {
         val testId = uniqueId(s"empty_first_${processType}_$location")
         val (entity, output, paths) = createTestEntity(
           2300, testId, useCatalog = useCatalog, partitionOnSource = true,
@@ -859,7 +871,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
       }
     }
 
-    test(s"Empty first slice keeps the order of several partition columns ($location)") {
+    test(
+      s"Empty first slice keeps the order of several partition columns ($location)",
+      RepeatedVariant.when(!useCatalog): _*
+    ) {
       val testId = uniqueId(s"empty_first_two_$location")
       val (entity, output, paths) = createTestEntity(
         2304, testId, useCatalog = useCatalog, partitionOnSource = true,
@@ -880,7 +895,10 @@ class FullProcessingSpec extends AnyFunSuite with SparkSessionTest {
     Seq(true, false).foreach { entityPartitioned =>
       val who = if (entityPartitioned) "partitioned" else "unpartitioned"
 
-      test(s"Allowed empty slice keeps a partitioned table, $who entity ($location)") {
+      test(
+        s"Allowed empty slice keeps a partitioned table, $who entity ($location)",
+        RepeatedVariant.when(!useCatalog): _*
+      ) {
         val testId = uniqueId(s"allowed_${who}_$location")
         val (creator, output, paths) = createTestEntity(
           2301, testId, useCatalog = useCatalog, partitionOnSource = true,
