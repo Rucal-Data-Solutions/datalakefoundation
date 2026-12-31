@@ -110,7 +110,10 @@ class HistoricMetricsSpec extends AnyFunSuite with SparkSessionTest with Summary
   Seq(false, true).foreach { table =>
     val destination = if (table) "table" else "path"
 
-    test(s"new, changed and unchanged rows are told apart, $destination destination") {
+    test(
+      s"new, changed and unchanged rows are told apart, $destination destination",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity(table)
       load(e, three)
 
@@ -121,7 +124,10 @@ class HistoricMetricsSpec extends AnyFunSuite with SparkSessionTest with Summary
       read(e).count() shouldBe 5
     }
 
-    test(s"inferred deletes are counted apart from changed rows, $destination destination") {
+    test(
+      s"inferred deletes are counted apart from changed rows, $destination destination",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity(table, inferDeletes = true)
       load(e, three :+ Rec(4, "d") :+ Rec(5, "e", region = "south"))
 
@@ -146,7 +152,10 @@ class HistoricMetricsSpec extends AnyFunSuite with SparkSessionTest with Summary
   }
 
   Seq(false, true).foreach { inferDeletes =>
-    test(s"an empty slice reports nothing, delete_missing $inferDeletes") {
+    test(
+      s"an empty slice reports nothing, delete_missing $inferDeletes",
+      RepeatedVariant.when(!inferDeletes): _*
+    ) {
       val e = entity(inferDeletes = inferDeletes)
       load(e, three)
 
@@ -168,7 +177,10 @@ class HistoricMetricsSpec extends AnyFunSuite with SparkSessionTest with Summary
   }
 
   Seq(false, true).foreach { inferDeletes =>
-    test(s"closing and adding versions is one merge, delete_missing $inferDeletes") {
+    test(
+      s"closing and adding versions is one merge, delete_missing $inferDeletes",
+      RepeatedVariant.when(!inferDeletes): _*
+    ) {
       val e = entity(inferDeletes = inferDeletes)
       load(e, three)
       def last = DeltaTable

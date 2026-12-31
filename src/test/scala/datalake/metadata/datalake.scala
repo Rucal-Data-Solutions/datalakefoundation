@@ -19,6 +19,16 @@ import org.json4s.jackson.JsonMethods._
 import org.apache.hadoop.fs.Path
 import java.sql.Timestamp
 
+/** Marks a test case that repeats another case of the same loop with one setting different, such
+  * as path instead of table. CI leaves these out on pull requests and on pushes to main. A release
+  * and a plain `sbt test` run them.
+  */
+object RepeatedVariant extends Tag("datalake.RepeatedVariant") {
+
+  /** The tags of a test case in a loop: `test(name, RepeatedVariant.when(!table): _*)`. */
+  def when(repeat: Boolean): Seq[Tag] = if (repeat) Seq(this) else Nil
+}
+
 object SparkSessionTest {
   private[metadata] val isClusterMode = sys.env.get("DLF_TEST_MODE").contains("cluster")
   private val sessionId = sys.env.getOrElse("SPARK_APP_ID", s"dlf-tests-${System.nanoTime()}")
@@ -47,8 +57,10 @@ object SparkSessionTest {
       .setAppName(s"Rucal Unit Tests - $sessionId")
       .set("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
       .set("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-      .set("spark.ui.enabled", "true")
+      .set("spark.ui.enabled", "false")
       .set("spark.sql.shuffle.partitions", "4")
+      // The default of 50 is far more than the logs of the test tables need.
+      .set("spark.databricks.delta.snapshotPartitions", "2")
       .set("spark.sql.warehouse.dir", {
         val baseDir = if (isClusterMode)
           sys.env.getOrElse("DLF_TEST_DIR", System.getProperty("java.io.tmpdir"))

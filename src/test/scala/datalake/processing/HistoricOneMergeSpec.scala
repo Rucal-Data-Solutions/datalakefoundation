@@ -177,7 +177,10 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
   Seq(false, true).foreach { table =>
     val destination = if (table) "table" else "path"
 
-    test(s"new, changed and missing keys are one commit, also in Change Data Feed, $destination") {
+    test(
+      s"new, changed and missing keys are one commit, also in Change Data Feed, $destination",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity(deletes = true, table = table)
       load(e, three)
       spark.sql(
@@ -200,7 +203,7 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
       changes shouldBe Map("insert" -> 2L, "update_preimage" -> 2L, "update_postimage" -> 2L)
     }
 
-    test(s"a moved key and an unchanged load on a $destination") {
+    test(s"a moved key and an unchanged load on a $destination", RepeatedVariant.when(!table): _*) {
       val e = entity(table = table)
       load(e, three)
       val v = version(e)
@@ -213,7 +216,10 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
   }
 
   Seq(false, true).foreach { deletes =>
-    test(s"nothing changed gives no commit, delete_missing $deletes") {
+    test(
+      s"nothing changed gives no commit, delete_missing $deletes",
+      RepeatedVariant.when(!deletes): _*
+    ) {
       val e = entity(deletes)
       load(e, three)
       val v = version(e)
@@ -223,7 +229,10 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
     }
 
     Seq(false, true).foreach { oldInSlice =>
-      test(s"a key that moves, delete_missing $deletes, old partition in slice $oldInSlice") {
+      test(
+        s"a key that moves, delete_missing $deletes, old partition in slice $oldInSlice",
+        RepeatedVariant.when(deletes != oldInSlice): _*
+      ) {
         val e = entity(deletes)
         load(e, three :+ Rec(5, "e", "east"))
         val anchor = if (oldInSlice) Seq(Rec(2, "b")) else Nil
@@ -433,6 +442,8 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
   }
 
   for (dv <- Seq(false, true); deletes <- Seq(false, true)) {
+    val repeat = RepeatedVariant.when(dv != deletes)
+
     def table(): Entity = {
       val e = entity(deletes)
       load(e, three)
@@ -447,27 +458,32 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
     def complete(changes: Rec*): Seq[Rec] =
       if (deletes) three.filterNot(r => changes.exists(_.id == r.id)) ++ changes else changes
 
-    test(s"a normal load raises nothing, dv $dv, deletes $deletes") {
+    test(
+      s"a normal load raises nothing, dv $dv, deletes $deletes",
+      repeat: _*
+    ) {
       val e = table()
       load(e, complete(Rec(1, "A"), Rec(4, "d")))
       current(e) shouldBe cur(Rec(1, "A"), Rec(2, "b"), Rec(3, "c", "south"), Rec(4, "d"))
     }
 
     test(
-      s"another load adds the new key with another value, dv $dv, deletes $deletes"
+      s"another load adds the new key with another value, dv $dv, deletes $deletes",
+      repeat: _*
     ) {
       val e = table()
       stopped(e, frame(Seq(Rec(4, "d"), Rec(1, "A"))))(load(e, complete(Rec(4, "other"))))
       current(e) shouldBe cur(Rec(1, "a"), Rec(2, "b"), Rec(3, "c", "south"), Rec(4, "other"))
     }
 
-    test(s"another load applies the same change, dv $dv, deletes $deletes") {
+    test(s"another load applies the same change, dv $dv, deletes $deletes", repeat: _*) {
       val e = table()
       stopped(e, frame(Seq(Rec(1, "A"), Rec(4, "d"))))(load(e, complete(Rec(1, "A"))))
     }
 
     test(
-      s"another load closes the row that was to be closed, dv $dv, deletes $deletes"
+      s"another load closes the row that was to be closed, dv $dv, deletes $deletes",
+      repeat: _*
     ) {
       val e = table()
       stopped(e, frame(Seq(Rec(1, "A")))) {
@@ -476,19 +492,20 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
     }
 
     test(
-      s"another load moves the changed key away, dv $dv, deletes $deletes"
+      s"another load moves the changed key away, dv $dv, deletes $deletes",
+      repeat: _*
     ) {
       val e = table()
       stopped(e, frame(Seq(Rec(1, "A"))))(load(e, complete(Rec(1, "a", "south", 200L))))
     }
 
-    test(s"another load moves the same key, dv $dv, deletes $deletes") {
+    test(s"another load moves the same key, dv $dv, deletes $deletes", repeat: _*) {
       val e = table()
       stopped(e, frame(Seq(Rec(1, "a", "south"))))(load(e, complete(Rec(1, "x", "south", 200L))))
       current(e) shouldBe cur(Rec(1, "x", "south"), Rec(2, "b"), Rec(3, "c", "south"))
     }
 
-    test(s"another load closes the moved key, dv $dv, deletes $deletes") {
+    test(s"another load closes the moved key, dv $dv, deletes $deletes", repeat: _*) {
       val e = table()
       stopped(e, frame(Seq(Rec(1, "a", "south")))) {
         open(e).update(col("ID") === 1, Map(p("IsCurrent") -> lit(false)))
@@ -496,7 +513,8 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
     }
 
     test(
-      s"another load that changes other keys or adds the same new row passes, dv $dv, deletes $deletes"
+      s"another load that changes other keys or adds the same new row passes, dv $dv, deletes $deletes",
+      repeat: _*
     ) {
       val e = table()
       loadDf(
@@ -762,7 +780,7 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
   }
 
   Seq(true, false).foreach { ansi =>
-    test(s"a delivered hash that is not text, ANSI $ansi") {
+    test(s"a delivered hash that is not text, ANSI $ansi", RepeatedVariant.when(!ansi): _*) {
       withAnsi(ansi) {
         import spark.implicits._
         val e = entity(deletes = true)
@@ -785,7 +803,10 @@ class HistoricOneMergeSpec extends AnyFunSuite with SparkSessionTest with Summar
       }
     }
 
-    test(s"a delivered key as text against an int column, ANSI $ansi") {
+    test(
+      s"a delivered key as text against an int column, ANSI $ansi",
+      RepeatedVariant.when(!ansi): _*
+    ) {
       withAnsi(ansi) {
         val e = intKeys()
         def run(rows: (Long, Int, String, String)*) =

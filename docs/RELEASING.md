@@ -18,6 +18,12 @@ VERSION=1.7.0
 
 Building never modifies `version.properties`.
 
+## Tests in CI
+
+CI runs the tests in four groups next to each other. Pull requests and pushes to `main` leave out the test cases tagged `datalake.RepeatedVariant`: cases that repeat another one with a single setting different, such as path instead of table. A release runs them, and so does a plain `sbt test`.
+
+Run one group locally with `.github/scripts/test-group.sh <group>`, where `<group>` is `historic-one-merge`, `moved-keys-partitions`, `hash-migration` or `rest`. Add `--all` to include the tagged cases.
+
 ## Nightly builds
 
 Every push to `main` that passes CI replaces the rolling **`nightly`** GitHub pre-release with a JAR of that commit. Nightlies are:
@@ -37,7 +43,7 @@ Merging to `main` never produces a stable release.
 The workflow:
 
 1. refuses to run if it is not on `main`, if the input is not `x.y.z`, if it differs from `version.properties`, or if tag `v<version>` already exists;
-2. runs the full test suite;
+2. runs every test, in the four groups of `.github/scripts/test-group.sh`, and stops if one group fails;
 3. publishes the signed artifacts to Maven Central, including the test JAR (classifier `tests`) that plugins use for `SparkSessionTest`;
 4. creates tag `v<version>` and a GitHub release with the JAR, marked as *latest*.
 

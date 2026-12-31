@@ -296,7 +296,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
   } {
     val where = s"a ${if (table) "table" else "path"}, autoMerge $evolve"
 
-    test(s"historic converts an old table on $where without new versions, only once") {
+    test(
+      s"historic converts an old table on $where without new versions, only once",
+      RepeatedVariant.when(table == evolve): _*
+    ) {
       val e = entity("historic", table)
       writeOld(e, source(three: _*), ansiMode = false)
 
@@ -319,7 +322,7 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
       }
     }
 
-    test(s"merge rewrites an old table on $where once") {
+    test(s"merge rewrites an old table on $where once", RepeatedVariant.when(table == evolve): _*) {
       val e = entity("merge", table)
       writeOld(e, source(three: _*), ansiMode = false)
 
@@ -487,7 +490,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
   for (table <- Seq(false, true)) {
     val where = if (table) "table" else "path"
 
-    test(s"historic on a $where refuses an unknown format before it reads the slice") {
+    test(
+      s"historic on a $where refuses an unknown format before it reads the slice",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity("historic", table)
       writeOld(e, source(three: _*), ansiMode = false)
       setMarker(e, "x2")
@@ -501,7 +507,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
       version(e) shouldBe written
     }
 
-    test(s"historic on a $where loads a delivered hash whatever the marker says") {
+    test(
+      s"historic on a $where loads a delivered hash whatever the marker says",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity("historic", table)
       def hashed(name: String, hash: String) =
         source((1, name, "n")).withColumn(p("SourceHash"), lit(hash))
@@ -518,7 +527,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
       operations(e, "UPDATE") shouldBe 0
     }
 
-    test(s"historic on a $where sets a lost marker again without rewriting") {
+    test(
+      s"historic on a $where sets a lost marker again without rewriting",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity("historic", table)
       process(e, source(three: _*), strategy("historic"))
       dropMarker(e)
@@ -529,7 +541,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
       operations(e, "UPDATE") shouldBe 0
     }
 
-    test(s"historic on a $where goes on when the marker cannot be set") {
+    test(
+      s"historic on a $where goes on when the marker cannot be set",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity("historic", table)
       writeOld(e, source(three: _*), ansiMode = false)
 
@@ -543,7 +558,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
       operations(e, "UPDATE") shouldBe 1
     }
 
-    test(s"the first run on a $where marks the table only for Historic") {
+    test(
+      s"the first run on a $where marks the table only for Historic",
+      RepeatedVariant.when(!table): _*
+    ) {
       for ((processtype, expected) <- Seq("historic" -> Some("x1"), "merge" -> None)) {
         val e = entity(processtype, table)
         process(e, source(three: _*), strategy(processtype))
@@ -797,7 +815,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
   )
 
   for ((label, df) <- otherTypes; evolve <- Seq(true, false)) {
-    test(s"merge sees no change in $label, autoMerge $evolve") {
+    test(
+      s"merge sees no change in $label, autoMerge $evolve",
+      RepeatedVariant.when(evolve && label != "int for bigint"): _*
+    ) {
       val e = entity("merge")
       process(e, silverTyped, strategy("merge"))
 
@@ -857,7 +878,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
   for (table <- Seq(false, true)) {
     val where = if (table) "table" else "path"
 
-    test(s"full loads and first runs on a $where write the new hash only") {
+    test(
+      s"full loads and first runs on a $where write the new hash only",
+      RepeatedVariant.when(!table): _*
+    ) {
       for (processtype <- Seq("merge", "historic")) {
         val first = entity(processtype, table)
         process(first, source((1, "a", "n")), strategy(processtype))
@@ -873,7 +897,10 @@ class HashMigrationSpec extends AnyFunSuite with SparkSessionTest {
       }
     }
 
-    test(s"a full load on a $where stores the hash in the types of the table") {
+    test(
+      s"a full load on a $where stores the hash in the types of the table",
+      RepeatedVariant.when(!table): _*
+    ) {
       val e = entity("merge", table)
       def df(value: String) = source((1, "a", "n")).withColumn("st", expr(value))
       writeOld(e, df("named_struct('x', 1, 'y', 2)"), ansiMode = true)

@@ -19,14 +19,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
     - name: Checkout
       uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
 
     - name: Validate release request
       env:
@@ -50,6 +50,36 @@ jobs:
           exit 1
         fi
 
+  # Every test, the repeated variants included.
+  test:
+    needs: validate
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+    with:
+      all: true
+      version: ${{ inputs.version }}
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    # Re-running failed jobs does not repeat the validation.
+    - name: Check that the tag does not exist
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        if git ls-remote --exit-code --tags origin "refs/tags/v${INPUT_VERSION}" > /dev/null; then
+          echo "::error::Tag v${INPUT_VERSION} already exists."
+          exit 1
+        fi
+
     - name: Set up Java
       uses: actions/setup-java@v4
       with:
@@ -59,11 +89,6 @@ jobs:
 
     - name: Setup sbt launcher
       uses: sbt/setup-sbt@v1
-
-    - name: Build and tests
-      env:
-        DLF_VERSION: ${{ inputs.version }}
-      run: sbt +test
 
     - name: Import GPG key
       run: echo "${{ secrets.PGP_SECRET }}" | base64 --decode | gpg --batch --import

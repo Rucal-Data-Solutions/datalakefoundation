@@ -1,0 +1,49 @@
+name: Tests
+
+# The test run of scala.yml and release.yml, in groups that run next to each other.
+# The groups are defined in .github/scripts/test-group.sh.
+on:
+  workflow_call:
+    inputs:
+      all:
+        description: 'Also run the repeated variants (tag datalake.RepeatedVariant)'
+        type: boolean
+        default: false
+      version:
+        description: 'DLF_VERSION for the build; empty gives the snapshot version'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  group:
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [historic-one-merge, moved-keys-partitions, hash-migration, rest]
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: 17
+        distribution: 'temurin'
+        cache: 'sbt'
+
+    - name: Setup sbt launcher
+      uses: sbt/setup-sbt@v1
+
+    - name: Build and tests
+      env:
+        DLF_VERSION: ${{ inputs.version }}
+        GROUP: ${{ matrix.group }}
+        GROUP_COUNT: ${{ strategy.job-total }}
+        ALL: ${{ inputs.all && '--all' || '' }}
+      run: .github/scripts/test-group.sh "$GROUP" $ALL
