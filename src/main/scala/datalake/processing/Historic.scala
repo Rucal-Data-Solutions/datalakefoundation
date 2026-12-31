@@ -26,11 +26,14 @@ final object Historic extends ProcessStrategy {
     *   runs between classifying and merging
     * @param broadcastRows
     *   the largest number of rows or keys that is broadcast
+    * @param warnedMoves
+    *   the number of moving keys from which the load can warn
     */
   private[processing] def run(
       processing: Processing,
       beforeMerge: () => Unit = () => (),
-      broadcastRows: Long = BroadcastKeys
+      broadcastRows: Long = BroadcastKeys,
+      warnedMoves: Long = MovedKeys.WarnedMoves
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env: Environment = processing.environment
 
@@ -59,7 +62,8 @@ final object Historic extends ProcessStrategy {
           marker,
           partitions,
           beforeMerge,
-          broadcastRows
+          broadcastRows,
+          warnedMoves
         )
       }
     }
@@ -80,7 +84,8 @@ final object Historic extends ProcessStrategy {
       marker: Option[String],
       partitions: Seq[PartitionValues],
       beforeMerge: () => Unit,
-      broadcastRows: Long
+      broadcastRows: Long,
+      warnedMoves: Long
   )(implicit spark: SparkSession): Unit = {
     implicit val env: Environment = processing.environment
 
@@ -168,7 +173,15 @@ final object Historic extends ProcessStrategy {
       case Some(here) if canMove && inPartitions.counts.keys(New) > 0 =>
         val elsewhere =
           table.toDF.as("target").where(isCurrent && not(coalesce(here, lit(false))))
-        findMoved(inPartitions, elsewhere, pk, partitions.map(_.column), broadcastRows)
+        val started = System.nanoTime()
+        val moved =
+          findMoved(inPartitions, elsewhere, pk, partitions.map(_.column), broadcastRows)
+        logger.info(
+          "Checked for keys outside the partitions of the slice in " +
+            s"${(System.nanoTime() - started) / 1000000} ms, " +
+            s"${moved.counts.keys(Moved, MovedRepair)} key(s) move."
+        )
+        moved
       case _ => inPartitions
     }
 
@@ -188,6 +201,15 @@ final object Historic extends ProcessStrategy {
           s"$repaired keys had more than one current row in ${processing.destination}. All of " +
             "them are closed and one new version is added."
         )
+
+      MovedKeys
+        .manyMoving(
+          tally.keys(Moved, MovedRepair),
+          recordCount,
+          processing.destination,
+          warnedMoves
+        )
+        .foreach(logger.warn(_))
 
       val toWrite = tally.keys(New, Changed, Repair, Moved, MovedRepair)
       if (toWrite > 0 || tally.deleted > 0) {

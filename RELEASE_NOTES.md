@@ -1,8 +1,41 @@
 # Datalake Foundation Release Notes
 
+## v1.8.1
+
+This release changes how Merge looks for keys that moved to another partition, and adds a log line and a warning for moved keys. Coming from a version before 1.8.0? The [notes of v1.8.0](#v180) apply as well.
+
+### Check that your keys are unique
+
+A key is unique in the whole table, not only within a partition. This applies to Merge and Historic, as in 1.8.0.
+
+- When the same key in another partition is another record, for example a row per load date or the same customer number in two administrations, the partition column belongs in the `businesskey`. A key that the source delivers has to differ per partition itself.
+- A partition column that does not decide what a record is, such as the year, can stay outside the key. See the partition as an index.
+
+When a key is not unique and has exactly one row in another partition, Merge takes that row over and Historic closes it, without an error. When it has several, Merge stops with `RepeatedKeyException` and Historic closes all of them. A new table with a row per load date and without the date in the key therefore loses the previous day, without an error.
+
+Adding a `businesskey` to an existing table changes the calculated primary key, so the existing rows need the new key too.
+
+See [Keys and partitions](docs/processing/PROCESSING_STRATEGIES.md#keys-and-partitions) for an example.
+
+### Changes
+
+- Merge reads the other partitions once instead of several times to find moved keys, and stops early at a key with several rows. With very large numbers of keys that the partitions of the slice do not have (more than 100,000), and for some delivered keys, such as a timestamp or another data type than the key column, it works as before.
+- Merge and Historic log how long the search took and how many keys move: `Checked for keys outside the partitions of the slice in <ms> ms, <n> key(s) move.`
+- A warning is logged when at least 100 keys move and they are more than half of the records of the slice. The load continues. Keys that change between partitions that are both in the slice are not counted.
+- Loads of different partitions can write to the same table at the same time. With `delete_missing` they can conflict, see [Loads at the Same Time](docs/processing/DELETE_INFERENCE.md#loads-at-the-same-time).
+
+### Migration notes
+
+| Topic | Action required |
+|---|---|
+| **Setting of 1.8.0** | 1.8.0 had the setting `move_keys`. 1.8.1 does not know it and ignores it without a message. An entity where it is `false` needs a [unique key](#check-that-your-keys-are-unique) before you upgrade. |
+| **Log monitoring** | The message of `RepeatedKeyException` has a new advice, and can start with `At least one key of the slice` instead of a number of keys. |
+
+---
+
 ## v1.8.0
 
-This release changes how `SourceHash` is calculated, Merge no longer writes unchanged rows and moves keys that change partition, and a Historic load is written in one commit. No setting or script is needed to move existing tables, except for Merge entities that [keep a row per partition](#merge-moves-keys-that-change-partition). **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
+This release changes how `SourceHash` is calculated, Merge no longer writes unchanged rows and moves keys that change partition, and a Historic load is written in one commit. No setting or script is needed to move existing tables, except for tables where [the same key in another partition is another record](#merge-moves-keys-that-change-partition). **Read the migration notes before you upgrade: you cannot go back to an earlier version.**
 
 ### New source hash
 
@@ -37,12 +70,11 @@ This applies to Merge entities with a `partition` column, when the source delive
 - A delivered primary key that occurs more than once in the slice, while its row is in another partition, makes the load fail.
 - Loads with new keys also read the key column of the other partitions. Many moved keys make a load clearly slower.
 
-**If a Merge entity keeps a row per partition**, for example per load date or snapshot date, set `"move_keys": false` on it **before** you upgrade. No reload is needed. Without it, a key with exactly one earlier row is moved to the new partition, and that row is gone from the current table version. A key with more than one row elsewhere stops the load, but that does not protect keys with one row. For a new table, making the partition column a `businesskey` is the cleaner choice.
+**A key is unique in the whole table, not only within a partition.** When the same key in another partition is another record, for example a row per load date or the same customer number in two administrations, the partition column belongs in the `businesskey`. A key that the source delivers has to differ per partition itself. Otherwise a key with exactly one row in another partition is taken over by Merge and closed by Historic, without an error. Adding a `businesskey` changes the calculated primary key, so existing rows need the new key too. Keep such a table on 1.7.5 until its key is right.
 
-- New setting `move_keys` (boolean, default `true`), on the entity or connection, for Merge only. With `false`, Merge only looks in the partitions of the slice, as before. See [The `move_keys` setting](docs/processing/PROCESSING_STRATEGIES.md#the-move_keys-setting).
 - A load stops with `RepeatedKeyException`, and writes nothing, when a key would move but has more than one row outside the partitions of the slice.
 
-Keys that moved before the upgrade can have a row in more than one partition. These rows are not removed, and they make a load stop when such a key arrives in yet another partition. Remove the outdated rows, found with the Merge query under [Empty and special partition values](#empty-and-special-partition-values), or set `move_keys` to `false`.
+Keys that moved before the upgrade can have a row in more than one partition. These rows are not removed, and they make a load stop when such a key arrives in yet another partition. Remove the outdated rows, found with the Merge query under [Empty and special partition values](#empty-and-special-partition-values). When the rows are different records, the key has to be made unique first.
 
 See [Moved Keys in Merge](docs/processing/PROCESSING_STRATEGIES.md#moved-keys-in-merge) for the rules and the known limits.
 
@@ -113,8 +145,8 @@ With Merge, copies stay until you remove them. A later change is applied to the 
 | **Models that use `SourceHash`** | They see other values. |
 | **Stream entities**¹ | They keep the old hash until the stream plugin is updated. Do not let a stream entity and a Merge or Historic entity of this version write the same table. |
 | **Moving an entity from Merge or Historic to `stream`**¹ | With a stream plugin that is not updated, converted rows count as changed. Update the plugin first. |
-| **Merge entities with a row per partition** | Set `"move_keys": false` before you upgrade. Without it, a key with one earlier row moves. See [Merge moves keys that change partition](#merge-moves-keys-that-change-partition). |
-| **Merge keys that moved to another partition before** | Their extra rows make a load stop with `RepeatedKeyException` when the key arrives in a new partition. Remove the outdated rows with the help of the Merge query above, or set `move_keys` to `false`. |
+| **Tables where the same key in another partition is another record** | Keep them on 1.7.5 until the key is unique in the whole table. See [Merge moves keys that change partition](#merge-moves-keys-that-change-partition). |
+| **Merge keys that moved to another partition before** | Their extra rows make a load stop with `RepeatedKeyException` when the key arrives in a new partition. Remove the outdated rows with the help of the Merge query above. |
 | **Partitioned Merge and Historic tables** | Check for copies of rows with an empty partition value and remove them. See [Empty and special partition values](#empty-and-special-partition-values). |
 | **Historic keys that moved to another partition before** | They can have a current row in both partitions. Find them with the Historic query above. A load only repairs them when its slice holds both partitions, see [More Than One Current Row](docs/processing/PROCESSING_STRATEGIES.md#more-than-one-current-row). |
 | **Retries of Historic loads** | Retry on `ConcurrentLoadException` as well as on Delta's concurrency errors. |

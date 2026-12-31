@@ -100,19 +100,6 @@ class Processing(private val entity: Entity, sliceFile: String, options: Map[Str
 
   def allowEmptyFullLoad: Boolean = allowEmptyFull
 
-  /** Whether Merge looks for a key outside the partitions of the slice and moves its row. Another
-    * value than true or false fails, because rows can be lost when it is read as true.
-    */
-  def moveKeys: Boolean =
-    entity.Settings.get("move_keys").forall { value =>
-      Try(value.toString.toBoolean).getOrElse(
-        throw new DatalakeException(
-          s"Entity ${entity.Id} (${entity.Name}): move_keys has to be true or false, not '$value'.",
-          Level.ERROR
-        )
-      )
-    }
-
   private[processing] def sliceName: String = sliceFile
 
   private[processing] def getEntity: Entity = entity

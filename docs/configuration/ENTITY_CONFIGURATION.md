@@ -123,7 +123,7 @@ Multiple columns can be business keys - they are combined to form a composite ke
 Columns marked as `partition` are used as Delta Lake partition columns. This affects:
 - How data is physically organized on storage
 - Partition pruning during merge operations, rows with an empty partition value included (see [Partition filters](../processing/PROCESSING_STRATEGIES.md#partition-filters))
-- Whether a key can move: a key that arrives in another partition does not keep its old row as current. See [Merge](../processing/PROCESSING_STRATEGIES.md#moved-keys-in-merge), where `move_keys` turns this off, and [Historic](../processing/PROCESSING_STRATEGIES.md#keys-that-move-to-another-partition)
+- Where a key is stored, not which record it is: a key is unique in the whole table. When the same key in another partition is another record, make the partition column a `businesskey` too. See [Keys and partitions](../processing/PROCESSING_STRATEGIES.md#keys-and-partitions)
 - What a full load replaces: only the partitions present in the slice (see [Partition Handling](../processing/PROCESSING_STRATEGIES.md#partition-handling))
 
 ```json
@@ -244,7 +244,6 @@ Defined in each entity's `settings` block (overrides connection settings):
 | `silver_table` | Entity | Unity Catalog table name for silver |
 | `output_method` | Environment/Entity | Output type: `paths` or `catalog` |
 | `delete_missing` | Entity | Enable delete inference (see [Delete Inference](../processing/DELETE_INFERENCE.md)) |
-| `move_keys` | Connection/Entity | Merge only: move the row of a key that arrives in another partition. Boolean, default `true`. The entity value overrides the connection value. See [The `move_keys` setting](../processing/PROCESSING_STRATEGIES.md#the-move_keys-setting) |
 | `allow_empty_full_load` | Connection/Entity | Accept an empty slice on a `full` load when the destination still holds rows. An unpartitioned destination is emptied, a partitioned one keeps its rows. Boolean, default `false`. The entity value overrides the connection value. See [Empty slices](../processing/PROCESSING_STRATEGIES.md#empty-slices) |
 
 Example: a source that is legitimately empty at times (for instance a table that is cleared after each export) can opt in on the entity:
@@ -261,19 +260,6 @@ Example: a source that is legitimately empty at times (for instance a table that
 ```
 
 Set it on a connection to apply to all entities of that connection, and set it to `false` on an entity to switch it back off. A value that is not a valid boolean is treated as `false`.
-
-Example: a Merge entity that keeps a row per load date turns off moving keys:
-
-```json
-{
-  "id": 4,
-  "name": "daily_stock",
-  "processtype": "merge",
-  "settings": {
-    "move_keys": false
-  }
-}
-```
 
 ### Expression Variables
 

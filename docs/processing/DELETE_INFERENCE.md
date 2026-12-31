@@ -150,6 +150,10 @@ Current:  2024-12-31  (11 month gap)
 
 If the source system only provides recent changes, records modified in the middle of this gap may be incorrectly marked as deleted. Design your watermark expressions to minimize gaps.
 
+### Loads at the Same Time
+
+Loads with `delete_missing` that write to the same table at the same time can conflict and fail with Delta's `ConcurrentAppendException`, also when each load has its own partition. Run them one after the other, or run the failed load again.
+
 ### Rows Added by Another Load
 
 With Historic, a row that another load adds inside the delete window while this load runs can be marked as deleted. Such a row is not counted in `deleted` in the load summary.

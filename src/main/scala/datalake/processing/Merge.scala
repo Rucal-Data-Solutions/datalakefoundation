@@ -29,15 +29,19 @@ final object Merge extends ProcessStrategy {
 
   /** @param broadcastRows
     *   the largest number of rows or keys that is broadcast
+    * @param collectedKeys
+    *   the largest number of unknown keys that is looked up elsewhere in one pass
+    * @param warnedMoves
+    *   the number of moving keys from which the load can warn
     */
   private[processing] def run(
       processing: Processing,
-      broadcastRows: Long = HistoricClassification.BroadcastKeys
+      broadcastRows: Long = HistoricClassification.BroadcastKeys,
+      collectedKeys: Long = MovedKeys.CollectedKeys,
+      warnedMoves: Long = MovedKeys.WarnedMoves
   )(implicit spark: SparkSession): Option[StreamingQuery] = {
     implicit val env:Environment = processing.environment
 
-    // Read first, so that a wrong value also fails the first run.
-    val moveKeys = processing.moveKeys
     val isFirstRun = this.isFirstRun(processing.destination)
 
     if (isFirstRun) {
@@ -52,7 +56,16 @@ final object Merge extends ProcessStrategy {
       var keyDelivered = false
       processing.withHashedSource(Some(silver), deliveredKey = found => keyDelivered = found) {
         (source, _, partitions) =>
-          load(processing, source, partitions, silver, moveKeys, keyDelivered, broadcastRows)
+          load(
+            processing,
+            source,
+            partitions,
+            silver,
+            keyDelivered,
+            broadcastRows,
+            collectedKeys,
+            warnedMoves
+          )
       }
     }
   }
@@ -66,9 +79,10 @@ final object Merge extends ProcessStrategy {
       datalake_source: DatalakeSource,
       partitions: Seq[PartitionValues],
       silver: StructType,
-      moveKeys: Boolean,
       keyDelivered: Boolean,
-      broadcastRows: Long
+      broadcastRows: Long,
+      collectedKeys: Long,
+      warnedMoves: Long
   )(implicit
       spark: SparkSession
   ): Option[StreamingQuery] = {
@@ -89,9 +103,9 @@ final object Merge extends ProcessStrategy {
 
     val businessKeys = processing.getEntity.Columns("businesskey").map(_.Name)
     val moved = partitionFilterColumn
-      .filter(_ => moveKeys)
       .filter(_ => MovedKeys.canMove(partitions, businessKeys, keyDelivered))
       .flatMap { here =>
+        val started = System.nanoTime()
         MovedKeys.find(
           source.select(col(HistoricClassification.quoted(processing.primaryKeyColumnName))),
           recordCount,
@@ -100,16 +114,31 @@ final object Merge extends ProcessStrategy {
           partitions,
           here,
           sameKey,
-          broadcastRows
+          broadcastRows,
+          moving => {
+            logger.info(
+              "Checked for keys outside the partitions of the slice in " +
+                s"${(System.nanoTime() - started) / 1000000} ms, $moving key(s) move."
+            )
+            MovedKeys
+              .manyMoving(moving, recordCount, processing.destination, warnedMoves)
+              .foreach(logger.warn(_))
+          },
+          collectedKeys
         )
       }
     // Moving such a key would overwrite every one of its rows with the same content.
     moved.filter(_.repeated > 0).foreach { m =>
+      // A search that stopped early does not know how many keys there are.
+      val keys =
+        if (m.counted) s"${m.repeated} key(s) of the slice have"
+        else "At least one key of the slice has"
       throw RepeatedKeyException(
-        s"${m.repeated} key(s) of the slice have no row in the partitions of the slice and " +
+        s"$keys no row in the partitions of the slice and " +
           s"more than one row outside them in ${processing.destination}. Nothing was written. " +
-          "Remove the extra rows, or set \"move_keys\" to false in the settings of the entity " +
-          "to keep a row per partition."
+          "Remove the outdated rows, or, when the rows are different records, make the partition " +
+          "column a \"businesskey\". A key that the source delivers has to differ per partition " +
+          "itself."
       )
     }
     // The partitions of the slice and of the rows that are to move.
